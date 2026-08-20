@@ -1,0 +1,30 @@
+[project]
+name = "x-influencer-discovery"
+version = "0.2.0"
+description = "Free-first X influencer discovery pipeline using Playwright, optional OpenAI, and optional MongoDB."
+requires-python = ">=3.11"
+dependencies = [
+  "ddgs>=9.14.4,<10",
+  "playwright>=1.45.0",
+  "python-dotenv>=1.0.1",
+  "pymongo>=4.8.0",
+  "openai>=1.40.0",
+  "sentence-transformers>=3.0.0",
+  "torch>=2.3",
+  "transformers>=4.41.2,<6"
+]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["x_influencer_discovery*"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

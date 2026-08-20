@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import logging
+import json
+from collections.abc import Iterable
+from typing import Any
+
+from .models import XProfile
+
+logger = logging.getLogger(__name__)
+
+
+class ArticleLinkFilter:
+    """Use a small LLM classification pass to reject unrelated public articles."""
+
+    def __init__(self, api_key: str | None, model: str = "gpt-5-nano"):
+        self.api_key = api_key
+        self.model = model
+
+    def enabled(self) -> bool:
+        return bool(self.api_key)
+
+    def filter_articles(
+        self,
+        field: str,
+        keywords: list[str],
+        articles: list[dict[str, str]],
+    ) -> list[dict[str, str]]:
+        if not articles or not self.api_key:
+            return articles
+
+        qualified_ids: set[str] = set()
+        try:
+            from openai import OpenAI
+
+            client = OpenAI(api_key=self.api_key)
+            for offset in range(0, len(articles), 50):
+                batch = articles[offset:offset + 50]
+                prompt = (
+                    "Filter public-search article links for an X influencer discovery task. "
+                    "The field is the primary and mandatory subject. Keywords only refine the field; they are "
+                    "not independent subjects. Keep an article when its title and URL show that it is directly "
+                    "about the field, or that a keyword is explicitly discussed in the context of the field. "
+                    "Prefer field-specific influencer or expert lists. For example, when the field is Marketing "
+                    "and a keyword is AI in Marketing, keep Marketing influencer lists and AI-in-Marketing lists, "
+                    "but reject generic AI influencer lists. The page should reasonably identify relevant experts, "
+                    "influencers, thought leaders, or X accounts. Reject broad keyword-only pages, sports, "
+                    "entertainment, celebrities, unrelated news, unrelated directories, and ambiguous results. "
+                    "Judge relevance from the title and URL; search_term only records which query found the page "
+                    "and is not evidence that the page qualifies. "
+                    "Use only the supplied IDs; do not create links or IDs.\n"
+                    f"Field: {field}\n"
+                    f"Keywords: {json.dumps(keywords, ensure_ascii=False)}\n"
+                    f"Articles: {json.dumps(batch, ensure_ascii=False)}"
+                )
+                response = client.responses.create(
+                    model=self.model,
+                    input=prompt,
+                    text={
+                        "format": {
+                            "type": "json_schema",
+                            "name": "qualified_article_links",
+                            "strict": True,
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "qualified_ids": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    }
+                                },
+                                "required": ["qualified_ids"],
+                                "additionalProperties": False,
+                            },
+                        }
+                    },
+                )
+                parsed: dict[str, Any] = json.loads(getattr(response, "output_text", "") or "{}")
+                valid_ids = {article["id"] for article in batch}
+                qualified_ids.update(
+                    str(article_id)
+                    for article_id in parsed.get("qualified_ids", [])
+                    if str(article_id) in valid_ids
+                )
+        except Exception as exc:
+            logger.warning("Public article-link filtering failed; discarding unverified links: %s", exc)
+            return []
+
+        return [article for article in articles if article["id"] in qualified_ids]
+
+
+class ProfileClassifier:
+    """Optional OpenAI classifier used only for person/company classification."""
+
+    def __init__(self, api_key: str | None, model: str = "gpt-5-nano"):
+        self.api_key = api_key
+        self.model = model
+
+    def enabled(self) -> bool:
+        return bool(self.api_key)
+
+    def classify_profiles(self, profiles: Iterable[XProfile]) -> dict[str, str]:
+        """Return only `person_name` or `company_name`, in bounded batches."""
+        if not self.api_key:
+            return {}
+        try:
+            from openai import OpenAI
+            client = OpenAI(api_key=self.api_key)
+            payloads = [
+                {"handle": p.handle, "name": p.name, "bio": p.bio, "followers": p.followers.estimated}
+                for p in profiles
+            ]
+            labels: dict[str, str] = {}
+            for offset in range(0, len(payloads), 25):
+                payload = payloads[offset:offset + 25]
+                prompt = (
+                    "Classify each X profile below as exactly one label: person_name or company_name. "
+                    "person_name means an individual human. company_name means a company, publication, "
+                    "community, media brand, product, or organization. Return only a JSON object keyed by handle, "
+                    "with each value exactly person_name or company_name.\n%s"
+                ) % json.dumps(payload, ensure_ascii=False)
+                response = client.responses.create(model=self.model, input=prompt)
+                try:
+                    batch = json.loads(getattr(response, "output_text", "") or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(batch, dict):
+                    continue
+                for handle, value in batch.items():
+                    if value in {"person_name", "company_name"}:
+                        labels[str(handle).lower()] = value
+            return labels
+        except Exception as exc:
+            # Cost/stability: never fail the pipeline because optional classification failed.
+            logger.warning("Profile classification failed: %s", exc)
+            return {}
