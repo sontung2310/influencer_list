@@ -1,110 +1,79 @@
-# Research: Durable X Influencer Discovery Queue
+# Research: Platform-Aware Influencer Discovery
 
 ## Decisions
 
-### Queue: LocalStack SQS FIFO
+### Shared candidate collection
 
-Use a FIFO queue per company. FIFO supports a producer-provided deduplication
-ID, but that window is only five minutes. Use a transient run ID plus normalized
-URL for the ID so duplicate sends within a run collapse while a fresh run can
-requeue the same URL immediately. This complements the in-memory URL set and
-Mongo's unique profile URL index.
-Use a durable LocalStack volume with `PERSISTENCE=1`; a message becomes visible
-again after its visibility timeout when processing stops before acknowledgement.
-Configure one delivery before DLQ routing. A technical failure is released
-immediately rather than retaining the crash-recovery visibility lease.
+Use one MongoDB collection, `influencer_candidates`, for all companies and
+platforms. Store one candidate relationship per
+`company_id + platform + account_id`. This keeps company-specific relevance,
+eligibility, freshness, and scores independent while allowing one account to
+be evaluated for many companies.
 
-### Queue body: normalized profile URL only
+Use the platform-native account ID when available. If discovery cannot obtain
+it, use a canonical profile URL as the temporary `account_id` fallback. Keep
+the current handle and profile URL for display and retrieval. Do not persist a
+separate derived `account_key` or `last_evaluated_at`; `updated_at` represents
+the last successful complete refresh and evaluation write.
 
-The queue body remains minimal because the URL is sufficient to fetch current
-profile data, recent posts, and relationships. Delivery metadata stays in SQS;
-parent relationship and discovery evidence are neither required nor persisted.
+### Platform-flexible profile shape
 
-### FIFO failure isolation and local X-session safety
+Keep normalized fields shared across platforms in `profile`, and put optional
+platform-specific fields in `platform_data`. The common pipeline consumes the
+normalized account reference and evaluation contract; platform adapters map
+TikTok, Instagram, and future platform fields into that contract. X is the only
+adapter implemented in this feature.
 
-Use one deterministic profile FIFO group,
-`profile-<SHA-256(normalized-profile-url)>`, per URL and retain a global
-non-blocking local lock for the full discovery/consumer process. A company-wide
-group turns one unacknowledged retry into a head-of-line block for every later
-profile. Per-profile groups let healthy profiles progress while SQS retries or
-dead-letters only the failed URL.
+### Queue partitioning
 
-The global local lock is required because grouping no longer prevents a second
-CLI process from receiving another group and making concurrent X browser
-requests. The queue body and names remain unchanged; consumers accept legacy
-company-slug messages until they drain. Reducing visibility merely shortens the
-stall and increases retry churn, while a separate delayed-retry queue would add
-another transient-work contract.
+Use one shared SQS FIFO queue and DLQ per platform, not one queue per company
+and not one global queue for every platform. X work uses one queue for all
+companies. Instagram and TikTok will use separate queues when their adapters
+are added. Queue messages carry `company_id`, `platform`, and an account
+reference because the same account can be evaluated for multiple companies.
 
-### Fast-fail X retrieval budget
+### FIFO group and deduplication strategy
 
-Use two local X attempts in a single SQS delivery: retry once after five
-seconds, then release the failed message immediately for SQS redrive. Configure
-one maximum SQS receive, so the message reaches the DLQ without another X
-fetch. This intentionally prioritises throughput and isolation over recovery
-from a later transient X/session change; the DLQ remains available for manual
-review or redrive.
+Use independent FIFO groups derived from the platform account identity or the
+complete job identity. Never put all messages in one FIFO group. The
+deduplication ID includes the transient run ID plus `company_id`, `platform`,
+and account identity, so duplicate discovery for one company is collapsed while
+the same account for another company remains an independent job.
 
-### Three-consecutive-failure X-access circuit breaker and local report
+The queue's group isolation prevents SQS head-of-line blocking. The consumer
+must also avoid application-level blocking: each account attempt has a
+configurable timeout, failed work is released immediately for retry or DLQ
+handling, and the worker continues with other available groups. One sequential
+X browser worker remains in place for session safety; a slow account can delay
+only its bounded current attempt, not repeated retries or unrelated queue work.
 
-Three consecutive first-delivery X profile/timeline failures in one received
-batch are a strong operational signal of an X access or markup outage, but not
-proof of a specific IP ban. Keep the normal fast-fail/DLQ decision for those
-three URLs. Before stopping, send a fresh URL-only message for every later
-untouched received URL and only then acknowledge its old delivery. This avoids
-the one-delivery policy redriving untouched work directly to the DLQ. If the
-handoff cannot complete, keep processing the received batch instead of
-stopping. Save a local JSON report listing successful, failed, and deferred
-URLs. A successful X fetch resets the streak; classifier, embedding, Mongo,
-queue, malformed-body, and later redrive outcomes do not trigger this stop.
-No paused queue, background worker, or persistent application state is added:
-a later `--resume` processes only queue work the operator explicitly starts.
-A fresh command checks the company queue before discovery and refuses a
-non-empty queue, making the `--resume` choice enforceable without a pause file.
+### Failure and circuit-breaker behavior
 
-### Candidate relevance: lexical overlap plus local embeddings
+Keep the existing fast-fail and DLQ behavior for individual failures. A
+platform-access circuit breaker remains for a configured consecutive failure
+streak, because several failures in one batch can indicate a shared access or
+markup outage. The circuit breaker must safely requeue untouched received work
+before stopping and must not trigger on one isolated failed account.
 
-Do not use BM25. Standard BM25's IDF changes with the document corpus, making
-one person's score depend on other candidates in a run. Exact whole-word/phrase
-matching against an operator-supplied related-term list is stable and free of
-model cost. MiniLM compares the supplied company summary to one candidate
-document built from bio and recent posts.
+### Migration
 
-### Browser concurrency: one
-
-Use one Playwright worker for all X actions, including public-article fetches
-when the shared browser is used. This protects the authenticated X session.
-Name classification runs after sequential fetches, retaining batch efficiency
-without concurrent browser activity.
-
-### One permanent candidate collection
-
-Use exactly one MongoDB collection for the company. Persist only latest
-candidate state and score. Do not create job queue, relationship, event,
-eligibility, or score-history collections.
-
-### Eligible-candidate freshness gate
-
-Use the existing eligible candidate document's `updated_at` value as a
-24-hour freshness gate immediately before a discovery source submits a URL to
-the queue. This prevents repeated browser and ranking work for an unchanged
-leaderboard entry without adding a second collection, queue payload field,
-history record, or operator flag. A missing record, absent/invalid timestamp,
-or timestamp older than 24 hours is submitted and processed normally.
-Ineligible accounts remain absent from MongoDB and are therefore always
-evaluated when rediscovered. The user accepts that an X change can remain
-invisible until the interval ends and does not want a company-brief,
-scoring-setting, or manual bypass. A message that was already queued before a
-record becomes fresh, including a redelivery, is intentionally processed rather
-than checked again by the consumer.
+Provide a non-destructive migration from company-specific collections and
+queues. Source records remain available until target counts, uniqueness, and
+sampled contents are validated. The migration is repeatable and uses the
+company context from the source collection or queue to construct the target
+job identity. Existing queue messages are converted to the platform-aware
+contract without persisting queue delivery metadata in MongoDB.
 
 ## Rejected Alternatives
 
 | Alternative | Why rejected |
 | --- | --- |
-| MongoDB as work queue | Requires job state in Mongo and conflicts with the one-collection decision. |
-| Standard BM25 | Candidate-set-dependent IDF makes scores unstable across runs. |
-| LLM term extraction | Adds cost and non-determinism despite an explicit curated term list. |
-| Multiple Playwright workers | Increases X session blocking risk. |
-| Persisting snowball parents/cursors | Adds data the operator explicitly does not want. |
-| Persisting rejected profiles only to avoid rediscovery | Violates the minimal eligible-leaderboard boundary and can hide newly eligible accounts. |
+| One MongoDB collection per company | Prevents simple cross-company operation and requires dynamic collection naming. |
+| One global queue for all platforms | A failure or rate-limit event on one platform can interfere with unrelated platform work. |
+| One FIFO message group for a shared queue | Creates head-of-line blocking when one account retries. |
+| One document per platform account with a growing company array | Makes company-specific updates, freshness, deletion, and leaderboard queries harder. |
+| Handle as permanent account identity | Handles can change and the same handle can exist on different platforms. |
+| Persisted `account_key` plus native ID | The derived key duplicates fields already represented by platform and account ID. |
+| Multiple X browser workers | Increases authenticated-session and rate-limit risk; bounded attempts preserve progress with one worker. |
+| Waiting for an in-process retry before continuing | Creates application-level blocking even when SQS groups are independent. |
+| TikTok and Instagram adapters in this feature | Expands scope before the X queue and storage migration is proven. |

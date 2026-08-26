@@ -13,6 +13,9 @@
 ### Session 2026-08-26
 
 - Q: Should we use one shared FIFO queue per platform—such as one X queue for all companies—while keeping separate queues for Instagram and TikTok? → A: Yes. Use one shared durable FIFO queue per platform, with company and account context in each work item; do not use one global queue for all platforms.
+- Q: When one account is slow or failing, should the worker stop that attempt after a bounded timeout, release it for retry or DLQ handling, and immediately continue with other accounts while keeping one sequential browser worker? → A: Yes. Keep one sequential browser worker with bounded attempts and immediate retry release.
+- Q: Should this feature implement X now while defining a platform-neutral storage and queue contract for TikTok and Instagram, with their fetchers added later? → A: Yes. Implement X now and add TikTok and Instagram adapters later.
+- Q: Should the implementation plan include a non-destructive migration of existing per-company collections and queues into the new shared collection and per-platform queue? → A: Yes. Include safe migration and rollback validation, preserving the old data and queues until the new path is verified.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -137,6 +140,59 @@ the normal path only when snowball is enabled.
    **Then** its score is based on its own profile and posts rather than on the
    source candidate.
 
+---
+
+### User Story 5 - Share candidate storage across companies and platforms (Priority: P1)
+
+An operator can evaluate the same social account for more than one company and
+can use the same data contract for different platforms. Company-specific
+scores and eligibility decisions remain separate while common profile fields
+and platform-specific fields remain understandable.
+
+**Why this priority**: Shared storage is the core redesign requirement and must
+be correct before multiple companies or platforms are added.
+
+**Independent Test**: Evaluate one account for two companies and two platform
+fixtures, then verify independent records, filtered leaderboards, and
+platform-specific payloads.
+
+**Acceptance Scenarios**:
+
+1. **Given** the same account is relevant to two companies, **When** both jobs
+   complete, **Then** two candidate relationship records exist with separate
+   company-specific evaluations and no duplicate within either company.
+2. **Given** two accounts have the same handle on different platforms, **When**
+   both are evaluated, **Then** they remain separate platform identities.
+3. **Given** a platform has fields unavailable on another platform, **When**
+   both records are stored, **Then** common fields use the shared profile shape
+   and additional fields remain inside platform-specific data.
+
+---
+
+### User Story 6 - Migrate existing company data safely (Priority: P2)
+
+An operator can move existing company-scoped candidate data and unfinished
+queue work into the shared collection and per-platform queues without losing
+records or creating duplicates.
+
+**Why this priority**: Existing work must remain recoverable during the schema
+and queue cutover.
+
+**Independent Test**: Run migration against fixture collections and queue
+messages, rerun it, and compare target counts and sampled payloads.
+
+**Acceptance Scenarios**:
+
+1. **Given** an existing company candidate collection, **When** migration runs,
+   **Then** records are mapped to the correct company, platform, account
+   identity, profile, platform data, evaluation, and update time.
+2. **Given** an unfinished source queue message, **When** its target message is
+   sent successfully, **Then** the source message can be acknowledged; if the
+   handoff fails, the source message remains recoverable.
+3. **Given** migration runs twice, **When** the second run completes, **Then**
+   target record counts do not increase and conflicting identities are
+   reported rather than silently overwritten.
+
 ### Edge Cases
 
 - A profile URL appears in different valid X URL forms or is found by several
@@ -167,6 +223,19 @@ the normal path only when snowball is enabled.
 - A URL already queued before it becomes fresh, including a redelivered URL,
   is fetched when consumed; the operator accepts this occasional repeated work
   rather than adding a second freshness check at consumption.
+- The same platform account is discovered for multiple companies; each company
+  receives an independent job and candidate relationship record.
+- Two platforms expose the same handle; they remain separate accounts unless a
+  later identity-resolution feature explicitly links them.
+- A platform-native account ID is unavailable; a canonical profile URL is used
+  as a temporary account identity and the fallback is visible for later repair.
+- One account reaches its timeout while other account groups are available; the
+  failed job is released and unrelated groups continue before its retry.
+- One platform has a broad access outage; only that platform's queue is subject
+  to its circuit-breaker behavior, while other platform queues remain isolated.
+- Migration encounters two source records that map to one target identity with
+  conflicting current data; the collision is reported and source data remains
+  recoverable.
 
 ## Requirements *(mandatory)*
 
@@ -185,7 +254,7 @@ the normal path only when snowball is enabled.
   unique article links, filtering article links in batches, reading retained
   articles, and submitting extracted normalized account references to the
   active platform's shared work queue.
-- **FR-004**: The system MUST process profile URL work durably: unfinished
+- **FR-004**: The system MUST process platform account work durably: unfinished
   work must be retryable after interruption, completed business outcomes must
   be acknowledged, and repeated technical failures must be isolated after the
   configured retry limit.
@@ -205,7 +274,7 @@ the normal path only when snowball is enabled.
   from topic relevance, frequency of appearance in the current run, followers,
   recent activity, and engagement; discovery source MUST NOT add a score bonus.
 - **FR-009**: The system MUST maintain exactly one permanent candidate record
-  per company, platform, and account identity in one shared MongoDB collection.
+  per company, platform, and account identity in one shared candidate collection.
   The record MUST contain a stable platform account ID when available, the
   current handle and profile URL, common profile fields, optional
   platform-specific data, the latest company-specific evaluation, and one
@@ -215,9 +284,9 @@ the normal path only when snowball is enabled.
 - **FR-010**: The system MUST allow the leaderboard to be retrieved ordered by
   latest final score.
 - **FR-011**: When snowball is enabled, the system MUST submit relevant
-  mention, quote-post target, and Following profile URLs from candidates at or
-  above the configured good hybrid-relevance threshold; when disabled it MUST
-  submit none.
+  mention, quote-post target, and Following account references from candidates
+  at or above the configured good hybrid-relevance threshold; when disabled it
+  MUST submit none.
 - **FR-012**: The system MUST report discovery progress, queue outcomes,
   eligibility outcomes, leaderboard writes/updates, snowball URLs, and queue
   depth for every run without adding these operational records to the permanent
@@ -230,21 +299,23 @@ the normal path only when snowball is enabled.
   interruption, without adding it to the permanent candidate collection.
 - **FR-014**: When three consecutive first-delivery X profile or timeline
   technical failures occur in one received batch, the system MUST apply the
-  existing technical-failure/DLQ handling to those three URLs. Before it stops,
-  it MUST send a fresh URL-only queue message for every later untouched
-  received URL and acknowledge the old delivery only after that send succeeds.
+  existing technical-failure/DLQ handling to those three account jobs. Before
+  it stops, it MUST send a fresh platform-aware queue message for every later
+  untouched received account and acknowledge the old delivery only after that
+  send succeeds.
   If any handoff cannot complete, it MUST continue processing the batch rather
   than stop. A successful X fetch MUST reset the consecutive-failure count.
   The controlled stop MUST not consume another batch; untouched main-queue work
   remains available only to a later explicit `--resume` run. A normal discovery
-  command MUST refuse a non-empty company queue rather than consume it.
-- **FR-015**: Before a newly discovered normalized URL is submitted to the
-  queue, the system MUST look it up in the company leaderboard. A URL with no
-  eligible record or with an update time older than the configured refresh
-  interval MUST be submitted for normal evaluation. A record updated within the
-  interval MUST not be submitted, retrieved, classified, ranked, persisted, or
-  used for snowball expansion. The default interval MUST be 24 hours. A URL
-  already in the queue is consumed normally without a second freshness lookup.
+  command MUST refuse a non-empty platform queue rather than consume it.
+- **FR-015**: Before a newly discovered normalized account reference is
+  submitted to the queue, the system MUST look up the candidate relationship
+  for the same company and platform. An account with no eligible record or with
+  an update time older than the configured refresh interval MUST be submitted
+  for normal evaluation. A record updated within the interval MUST not be
+  submitted, retrieved, classified, ranked, persisted, or used for snowball
+  expansion. The default interval MUST be 24 hours. An account already in the
+  queue is consumed normally without a second freshness lookup.
 
 - **FR-016**: Each platform MUST have one shared durable FIFO queue for all
   companies using that platform. Queue messages MUST include `company_id`,
@@ -262,6 +333,19 @@ the normal path only when snowball is enabled.
   attempt, release failed work for retry or dead-letter handling, and continue
   with other FIFO message groups. A platform-specific browser worker MAY remain
   sequential, but one account's retry MUST NOT create queue-wide blocking.
+
+- **FR-019**: Each platform account attempt MUST have a configurable maximum
+  duration. When the attempt fails or reaches that bound, the consumer MUST
+  release the current delivery for retry or dead-letter handling without waiting
+  for another attempt, then continue processing other available FIFO groups.
+  The bounded-attempt rule MUST apply to profile fetch, recent-content fetch,
+  and other platform retrieval stages.
+
+- **FR-020**: The rollout MUST provide a non-destructive migration path from
+  existing per-company candidate collections and platform queues into the shared
+  collection and per-platform queues. Existing data and unfinished work MUST be
+  preserved until migration validation succeeds, and the migration MUST be
+  repeatable without creating duplicate company-platform-account records.
 
 ### Key Entities *(include if feature involves data)*
 
@@ -305,6 +389,14 @@ the normal path only when snowball is enabled.
   through the configured fast-fail DLQ path, safely hands the other seven back
   to the main queue, consumes no later batch, and writes one report with three
   technical retry handles and seven `deferred_for_manual_resume` handles.
+- **SC-008**: When one account in a received batch reaches its attempt timeout
+  or fails, its delivery is released without an in-process retry wait and the
+  other available account groups in that batch continue processing before the
+  failed account is retried.
+- **SC-009**: A migration rehearsal preserves all eligible source records and
+  unfinished queue work, produces exactly one target record per
+  company-platform-account identity, and can be rerun without increasing target
+  record counts.
 
 ## Assumptions
 

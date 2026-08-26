@@ -1,71 +1,163 @@
-# Data Model: Durable X Influencer Discovery Queue
+# Data Model: Platform-Aware Influencer Discovery
 
 ## Permanent MongoDB Data
 
-One company maps to one collection, for example
-`influencer_discovery.marketing_eye_candidates`.
+All companies and platforms use one collection:
+
+```text
+influencer_discovery.influencer_candidates
+```
+
+One document represents one company-platform-account relationship. The same
+platform account may therefore appear in multiple documents when it is relevant
+to multiple companies.
 
 ```json
 {
-  "profile_url": "https://x.com/chiefmartec",
-  "handle": "chiefmartec",
-  "profile": {
-    "name": "Scott Brinker",
-    "bio": "Analyst and advisor...",
-    "profile_img_url": "https://...",
-    "followers": 43092,
-    "following": 8892,
-    "recent_posts": [{"text": "...", "created_at": "2026-08-20T00:00:00Z"}]
+  "company_id": "company_marketing_eye",
+  "company_name": "Marketing Eye",
+  "platform": "x",
+  "account": {
+    "account_id": "123456789",
+    "handle": "chiefmartec",
+    "profile_url": "https://x.com/chiefmartec"
   },
-  "latest_final_score": 82,
-  "updated_at": "2026-08-21T00:00:00Z"
+  "profile": {
+    "display_name": "Scott Brinker",
+    "bio": "Analyst and advisor...",
+    "avatar_url": "https://...",
+    "followers": 43092,
+    "following": 8892
+  },
+  "platform_data": {
+    "verified": true,
+    "recent_posts": [
+      {"text": "...", "posted_at": "2026-08-20T00:00:00Z"}
+    ]
+  },
+  "evaluation": {
+    "status": "eligible",
+    "latest_final_score": 82,
+    "score_breakdown": {
+      "topic_relevance": 30,
+      "frequently_appeared": 10,
+      "followers": 20,
+      "recent_activity": 10,
+      "engagement": 12
+    }
+  },
+  "updated_at": "2026-08-21T00:00:00Z",
+  "schema_version": 1
 }
 ```
 
+If a platform-native account ID is unavailable, `account.account_id` uses a
+canonical URL fallback such as
+`url:https://www.tiktok.com/@examplecreator`. A handle is retained as the
+current public name, not as permanent identity. `account_key` and
+`last_evaluated_at` are not persisted fields.
+
+Common fields remain queryable under `profile`. Platform-specific fields belong
+under `platform_data`; missing platform fields are omitted or set to `null`,
+and are never represented as zero unless the platform reports zero.
+
+## Indexes
+
 ```javascript
-db.marketing_eye_candidates.createIndex({ profile_url: 1 }, { unique: true })
-db.marketing_eye_candidates.createIndex({ latest_final_score: -1 })
+db.influencer_candidates.createIndex(
+  {
+    company_id: 1,
+    platform: 1,
+    "account.account_id": 1
+  },
+  { unique: true }
+)
+
+db.influencer_candidates.createIndex(
+  {
+    company_id: 1,
+    platform: 1,
+    "evaluation.latest_final_score": -1
+  }
+)
+
+db.influencer_candidates.createIndex(
+  {
+    company_id: 1,
+    platform: 1,
+    updated_at: -1
+  }
+)
 ```
 
-An eligible refresh replaces profile fields, score, and update time by upsert.
-Before new queue submission, the producer looks up this document by normalized
-`profile_url`. If `updated_at` is no more than the configured 24-hour refresh
-interval old, it does not submit the URL. Missing, invalid, or older timestamps
-are stale and are submitted for normal evaluation. Queue consumers do not
-repeat the lookup, so a URL already in the queue is fetched normally. An
-ineligible first evaluation does not create a record. A later ineligible refresh
-removes any existing record so the leaderboard remains current. No additional
-MongoDB collections or rejection-cache records are part of this design.
+The first index prevents duplicates for one company-platform-account while
+allowing the same account to exist for another company. The second index
+supports company/platform leaderboards. The third supports the producer's
+freshness lookup.
 
 ## Transient Queue Work
 
-SQS is the only location for delivery state. The body is defined in
-[queue-message.md](contracts/queue-message.md). Visibility, receive count, and
-DLQ status are service metadata, not candidate fields.
+The platform queue message contains only the context required to evaluate one
+relationship:
+
+```json
+{
+  "company_id": "company_marketing_eye",
+  "platform": "x",
+  "account": {
+    "account_id": "123456789",
+    "handle": "chiefmartec",
+    "profile_url": "https://x.com/chiefmartec"
+  }
+}
+```
+
+The queue stores delivery state, visibility, receive count, and DLQ state. It
+does not store full profile payloads, scores, source evidence, retry state, or
+parent relationships.
+
+The job identity is:
+
+```text
+company_id + platform + account.account_id
+```
+
+The FIFO group may use the account identity to serialize work for one account.
+The deduplication ID includes a transient run ID plus the complete job identity.
 
 ## In-Memory Run State
 
-- Normalized URLs produced during the run, to avoid repeated sends.
-- Per-handle appearance count for `frequently appeared`.
-- A transient run identifier combined with each normalized URL for FIFO
-  deduplication; it is not part of the message body or candidate schema.
-- URLs whose eligible persistence or business-ineligible deletion has completed,
-  so later duplicate deliveries can be acknowledged without another fetch.
-- A received batch's fetched profiles, posts, and classifier results.
+- Job identities submitted during the current run, to avoid duplicate sends.
+- Per-job appearance counts for `frequently_appeared` scoring.
+- Fetched profiles, recent content, and classifier results for the current batch.
+- Job identities whose business outcome or persistence has completed, so a
+  duplicate delivery can be acknowledged without another fetch.
+- Timeout, retry, and circuit-breaker counters for the current consumer run.
 
-This state is discarded at stop; the candidate schema does not expand to retain
-it.
+This state is discarded after the run. Queue delivery state remains in SQS and
+candidate state remains in MongoDB.
+
+## Migration Data
+
+The migration reads each existing company collection and adds:
+
+```text
+company_id        source configuration or deterministic migration mapping
+platform          x for existing X collections
+account.account_id canonical URL fallback from the normalized profile URL
+account.handle    current stored handle
+updated_at        source document update time
+```
+
+Existing profile fields map into `profile`; recent posts and X-specific fields
+map into `platform_data`; the old score maps into `evaluation`. Migration uses
+upsert on the target compound identity and is safe to rerun. Source collections
+and queues remain untouched until validation completes.
 
 ## Local Operational Report
 
-Each run writes one JSON report in `logs/`. It contains the run status and a
-handle-only operational funnel: unique X-post/public-search discovery counts
-(including source overlap), fresh eligible skips, business rejections and
-reasons, low-relevance/eligible evaluation scores, and technical retry reasons.
-Every handle-level item includes its canonical `handle_url`
-(`https://x.com/<handle>`) for direct operator inspection.
-It is an operator file rather than Mongo candidate data: it contains no profile
-payload, post text, source evidence, or queue receipt metadata. A controlled
-X-access stop records its untouched received handles as
-`deferred_for_manual_resume` retry outcomes.
-Timestamps use the `Australia/Sydney` timezone (GMT+10 AEST or GMT+11 AEDT).
+Each run writes a local JSON report containing company and platform context,
+source discovery counts, freshness skips, business rejections, eligible and
+low-relevance scores, timeout outcomes, retry/DLQ outcomes, queue depth, and
+circuit-breaker deferrals. Operational evidence remains outside the permanent
+candidate collection.

@@ -1,64 +1,81 @@
-# Implementation Plan: Durable X Influencer Discovery Queue
+# Implementation Plan: Platform-Aware Influencer Discovery
 
-**Branch**: `001-durable-influencer-queue` | **Date**: 2026-08-21 | **Spec**: [spec.md](spec.md)
+**Branch**: `001-durable-influencer-queue` | **Date**: 2026-08-26 | **Spec**: [spec.md](spec.md)
 
 ## Summary
 
-Replace the synchronous capped candidate pool with broad discovery: X Latest
-and public article discovery normalize URLs and submit them to a durable
-LocalStack SQS FIFO queue. One Playwright worker fetches profiles and five
-recent posts sequentially, batch-classifies valid profiles, applies eligibility,
-and independently scores people. MongoDB retains one current record per
-company/profile URL. Before a discovery source submits a URL, it skips a record
-updated within the configured 24-hour freshness interval; otherwise it queues
-the URL for normal processing. Any URL already received from the queue is
-processed normally.
-Optional snowball feeds qualifying relationships back into the same queue.
+Replace company-specific candidate collections and company-scoped URL-only
+queues with one shared MongoDB candidate collection and one durable FIFO queue
+per platform. Each permanent record represents one
+`company_id + platform + account_id` relationship, so the same social account
+can be evaluated independently for multiple companies. Each queue message
+contains company, platform, and account context. X is implemented first;
+TikTok and Instagram receive platform-neutral contracts and adapter boundaries
+but are outside this implementation.
+
+The X queue uses independent per-account FIFO groups and job-scoped
+deduplication. The consumer keeps one sequential authenticated X browser
+worker, but every account attempt has a configurable timeout. Failed work is
+released immediately for retry or DLQ handling; the worker never waits through
+an in-process retry before continuing with other available account groups. A
+platform-specific access circuit breaker remains for repeated shared failures.
+
+The rollout includes a repeatable, non-destructive migration from existing
+per-company candidate collections and queues. Old sources remain recoverable
+until target records, queue handoffs, and sampled payloads are validated.
 
 ## Technical Context
 
 **Language/Version**: Python 3.11+
 
 **Primary Dependencies**: Playwright, pymongo, sentence-transformers MiniLM,
-existing local name classifier, DDGS; add boto3 for SQS-compatible access
+existing local name classifier, DDGS, boto3-compatible SQS client
 
-**Storage**: One MongoDB candidate collection per company; LocalStack SQS FIFO
-profile queue plus dead-letter queue with a durable LocalStack volume
+**Storage**: One MongoDB collection, `influencer_candidates`, for all companies
+and platforms; LocalStack SQS FIFO work queue and DLQ per platform
 
 **Testing**: pytest with fake SQS/Mongo clients, saved X-like HTML fixtures,
-and LocalStack integration tests where practical
+platform-account fixtures, migration fixtures, and LocalStack integration tests
+where practical
 
-**Target Platform**: Local macOS development with Docker/LocalStack and an
-authenticated Playwright X browser session
+**Target Platform**: Local macOS development with Docker/LocalStack, MongoDB,
+and an authenticated Playwright X browser session
 
 **Project Type**: Python CLI pipeline
 
-**Performance Goals**: Accept every URL within configured browser safety
-limits; exactly one active X browser worker across all local company runs;
-batch one model call per received valid-profile batch; no ordinary-stop loss of
-received URLs; let unrelated profiles progress while an individual URL retries
+**Performance Goals**: No queue-wide retry blocking; failed account attempts
+release within the configured timeout; unrelated FIFO groups continue before a
+failed account is retried; exactly one active X browser worker; one batched
+classifier call per received valid-profile batch; no ordinary-stop loss of
+received work
 
-**Constraints**: URL-only queue body; deterministic per-profile FIFO groups;
-SQS dedup is temporary; a global local worker lock protects all Playwright X
-actions; score is independent of queue batch; one collection per company; no
-permanent evidence, jobs, relationships, eligibility, or score history; only
-stored eligible candidates participate in the 24-hour freshness gate
+**Constraints**: One shared collection; one FIFO queue per platform; queue
+messages contain account context but not full profile payloads; deterministic
+independent FIFO groups; bounded per-account attempts; one X browser worker;
+company-specific evaluation and freshness; no permanent evidence, queue job,
+eligibility history, or score history; X is the only adapter implemented now
 
-**Scale/Scope**: One company initially, roughly 20 terms plus public discovery
-and optional snowball; receive up to ten messages, sequential browser work
+**Scale/Scope**: Multiple companies may share the X queue and collection;
+receive up to ten messages; one sequential X browser worker; roughly 20 topic
+terms plus public discovery and optional snowball; TikTok and Instagram
+contracts are defined but adapters are deferred
 
 ## Constitution Check
 
+*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
+
 | Gate | Status | Plan response |
 | --- | --- | --- |
-| Independent relevance | Pass | Replace BM25 with deterministic term overlap plus local semantic similarity per profile. |
-| Durable queue work | Pass | Per-profile FIFO URL groups, URL hash dedup, delayed acknowledgement, retry/DLQ, legacy group compatibility, unique Mongo upserts. |
-| Safe X session | Pass | A global local lock permits one worker for all X browser actions; batch classifier runs only after sequential fetches. |
-| Minimal company data | Pass | One candidate collection and two indexes; no Mongo queue/evidence/event tables. |
-| Testable boundaries | Pass | Isolated normalizer, queue, scoring, storage, extraction, fixture, and integration tests. |
+| Independent relevance | Pass | Preserve deterministic lexical overlap and local semantic similarity; score each company-platform-account relationship independently. |
+| Durable, non-blocking queue work | Pass | Use one queue per platform, independent account/job groups, job-scoped deduplication, bounded attempts, immediate release, retry/DLQ, and no synchronous retry wait. |
+| Platform session safety | Pass | Keep one locked sequential X browser worker; bound each browser retrieval attempt and continue with other queue groups after release. |
+| Shared minimal candidate data | Pass | Use one shared collection, compound relationship identity, common profile fields, platform payload, company evaluation, and one `updated_at`; no extra history collections. |
+| Migration safety | Pass | Preserve source collections and queues until repeatable target validation succeeds; make upserts idempotent and collisions visible. |
+| Testable boundaries | Pass | Test storage identity, queue grouping, retry progress, timeout release, adapters, migration, parser fixtures, and lock contention independently. |
 
-**Post-design re-check**: Pass. The contracts and data model preserve the
-URL-only message and current-state-only candidate document.
+**Post-design re-check**: Pass. The data model, queue contract, CLI contract,
+and migration boundary preserve company-specific evaluation without allowing a
+single retrying account or platform to block unrelated work.
 
 ## Project Structure
 
@@ -70,177 +87,179 @@ specs/001-durable-influencer-queue/
 ├── data-model.md
 ├── quickstart.md
 ├── contracts/
-│   ├── queue-message.md
-│   └── cli.md
-└── checklists/requirements.md
+│   ├── cli.md
+│   └── queue-message.md
+├── checklists/requirements.md
+└── tasks.md
 
 x_influencer_discovery/
-├── __main__.py                 # CLI/configuration entry points
-├── config.py                   # queue, thresholds, summary, snowball
-├── pipeline.py                 # queue orchestration
-├── discovery.py                # retain public-search flow
-├── x_post_search.py            # retain X Latest discovery
-├── browser.py                  # one-worker browser operations
-├── x_profile_posts.py          # posts and relationship helpers
-├── extractors.py               # profile/mention/quote/Following parsers
-├── queueing.py                 # new SQS producer/consumer abstraction
-├── relevance.py                # new independent relevance logic
-├── scoring.py                  # revised final score
-├── storage.py                  # candidate upserts/leaderboard query
+├── __main__.py                 # CLI, company/platform inputs, export
+├── config.py                   # queue, thresholds, timeout, platform settings
+├── models.py                   # AccountRef, platform-neutral profile/evaluation data
+├── platforms.py                # adapter contract and X adapter registry boundary
+├── pipeline.py                 # queue orchestration and company evaluation
+├── discovery.py                # public-search discovery
+├── x_post_search.py            # X Latest discovery
+├── x_people_search.py          # X profile search helpers
+├── browser.py                  # locked X browser operations
+├── x_profile_posts.py          # X posts and relationship helpers
+├── extractors.py               # X profile and relationship parsing
+├── queueing.py                 # per-platform SQS producer/consumer abstraction
+├── storage.py                  # shared CandidateStore and freshness/leaderboard queries
+├── migration.py                # non-destructive legacy collection/queue migration
+├── relevance.py                # independent relevance logic
+├── scoring.py                  # company-specific final score
 └── local_classifier.py
 
 tests/
-├── fixtures/
-├── test_queueing.py
-├── test_relevance.py
 ├── test_candidate_storage.py
-├── test_snowball_extractors.py
-└── existing test_*.py
+├── test_queueing.py
+├── test_queueing_integration.py
+├── test_migration.py
+├── test_platform_contract.py
+├── test_relevance.py
+├── test_pipeline.py
+└── existing parser/scoring tests
 ```
 
-**Structure Decision**: Extend the existing single Python package. Add small
-queueing and relevance modules; retain discovery, browser, classifier,
-embedding, parser, and score utilities where their contracts remain valid.
+**Structure Decision**: Extend the existing single Python package. Add a
+platform adapter boundary and a migration module, and refactor the existing X
+fetchers behind those boundaries. Keep discovery, browser, classifier,
+embedding, parser, scoring, and queue components independently testable.
 
 ## Implementation Phases
 
-### Phase 0 — Configuration and independent relevance
+### Phase 0 — Finalize shared contracts and configuration
 
-1. Add `--company-summary`, retain `--related-terms`, and add threshold,
-   snowball, SQS, visibility, receive-size, and fixed-one-worker settings.
-2. Remove `public_candidate_cap`, `total_candidate_cap`, and
-   `detailed_ranking_pool`; retain/report browser scroll and author limits.
-3. Implement `relevance.py` with `term_matches_text`: phrase weight 3,
-   single-term weight 1, one hit per term per bio/post; lexical overlap is
-   0.45 bio coverage + 0.40 average post coverage + 0.15 post consistency.
-   Hybrid relevance is 0.60 lexical + 0.40 normalized local semantic score.
-4. Revise final score to topic relevance, frequently appeared in this run,
-   followers, recent activity, and engagement. Remove person confidence and
-   source-authority bonus.
-5. Unit-test score independence from other candidates and all threshold edges.
+1. Add stable `company_id` and active `platform` inputs while retaining
+   `company_name` as a display value.
+2. Define `AccountRef` with `account_id`, `handle`, and canonical
+   `profile_url`; use a canonical URL as the temporary identity fallback when
+   no native platform ID is available.
+3. Define the platform adapter boundary for normalize, fetch, extract, and
+   recent-content operations. Register X as the only active adapter; reserve
+   TikTok and Instagram names without implementing their fetchers.
+4. Add a configurable account-attempt timeout and document that it applies to
+   profile, recent-content, and relationship retrieval. Keep one X browser
+   worker and the exclusive local lock.
+5. Preserve the existing independent relevance and scoring design.
 
-### Phase 1 — Leaderboard and durable URL work
+### Phase 1 — Shared MongoDB candidate collection
 
-1. Add `queueing.py`; normalize valid forms to `https://x.com/<handle>`.
-2. Provision a FIFO queue and DLQ per company with durable LocalStack storage,
-   180-second crash-recovery visibility, one SQS delivery before redrive, and
-   ten-message batches.
-3. Send only `{ "profile_url": "https://x.com/<handle>" }`, group each message
-   by a deterministic `profile-<SHA-256(normalized-profile-url)>` key,
-   deduplicate within a run using a SHA-256 hash of transient run ID plus URL,
-   and hold an in-memory URL set. Consumers accept both the new profile group
-   and the legacy company-slug group until pre-change messages drain. FIFO may
-   return up to ten messages across profile groups in one receive batch.
-4. Acquire one global, non-blocking local worker lock before any Playwright X
-   action, including X-post discovery, profile retrieval, recent posts, and
-   Following pages. A second local process fails safely without performing an
-   X action or consuming a message.
-5. Upsert `marketing_eye_candidates`-style documents with unique `profile_url`
-   and descending `latest_final_score` indexes; store current profile, posts,
-   score, and update time only. Provide an exact URL freshness lookup using
-   `updated_at`; no additional MongoDB collection or index is required.
-6. Test sends, acknowledgement, retry/DLQ, independent progress across profile
-   groups, legacy group compatibility, worker-lock contention, and idempotent
-   upsert. There is no global profile ordering guarantee.
+1. Replace `CompanyCandidateStore` with a shared `CandidateStore` that opens
+   `influencer_candidates` rather than deriving a collection from the company
+   name.
+2. Create the unique compound index on
+   `company_id + platform + account.account_id`, the company/platform score
+   index, and the freshness index.
+3. Upsert one relationship document with common `profile` fields,
+   `platform_data`, company-specific `evaluation`, and `updated_at`. Do not
+   persist `account_key` or `last_evaluated_at`.
+4. Require company and platform context for `upsert`, `delete`, `is_fresh`, and
+   `leaderboard`. A rejection for one company MUST not delete another company's
+   relationship record.
+5. Add tests for same account across two companies, same company across two
+   platforms, idempotent refresh, handle changes with stable IDs, URL fallback,
+   freshness, deletion, and leaderboard filtering.
 
-### Phase 2 — Safe consumer and batched model work
+### Phase 2 — Per-platform queues with non-blocking retry behavior
 
-1. Receive up to ten URLs from one or more profile groups and fetch each
-   profile and recent posts sequentially through one active authenticated
-   Playwright worker. The producer applies the exact normalized-URL, 24-hour
-   freshness check before a newly discovered URL is submitted; the consumer
-   does not repeat that lookup. The worker may recreate
-   a browser context between actions to contain browser-state failures; it
-   never performs X actions concurrently.
-2. Make technical work fail fast: an X profile or timeline gets at most two
-   local attempts (one five-second delay) in its first SQS delivery. On failure,
-   immediately release the message for SQS redrive to the DLQ and continue with
-   the remaining profiles in the received batch. Other technical failures are
-   likewise redriven after their initial delivery. Acknowledge successful
-   business rejections without persistence. Retain handled URLs in memory for
-   the active run so a later duplicate delivery is acknowledged without another
-   fetch. If a receive is empty while main-queue depth is still non-zero,
-   continue bounded idle polling rather than report completion; log that
-   messages are invisible or pending redrive.
-3. Classify valid fetched profiles in one existing local-classifier batch. If a
-   classifier response omits one profile, leave only that profile retryable;
-   continue eligibility, scoring, persistence, and acknowledgement for profiles
-   with a valid classification result.
-4. Apply eligibility in order: fetch success; not requester; individual;
-   followers present and sufficient; current-year post; hybrid minimum.
-5. Score/upsert eligible candidates before deleting their message. Emit run
-   counts for sources, queue states, eligibility, writes, snowball, and depth.
-6. Treat three consecutive first-delivery X profile/timeline failures in one
-   received batch as an X-access circuit-breaker signal. Apply unchanged
-   fast-fail/DLQ handling to those three. Before stopping, send a fresh URL-only
-   message for each later untouched received URL, then acknowledge its original
-   delivery; if that handoff fails, continue the batch rather than risk loss
-   under the one-delivery policy. A successful X fetch resets the streak.
-   Write the handle-only discovery, freshness, decision, score, and retry
-   funnel to the local end-of-run report. Classifier, embedding, Mongo, queue,
-   malformed-body, and later redrive failures do not trigger this stop.
+1. Refactor `QueueMessage` from URL-only to the platform queue contract:
+   `company_id`, `platform`, and account reference.
+2. Refactor queue construction from company-derived names to platform-derived
+   names. Provision one queue and DLQ per platform; begin with
+   `x-profile-jobs.fifo` and its DLQ.
+3. Replace URL-only `_seen_urls`, appearance counts, and delivery grouping with
+   complete job identities. The same account for two companies MUST not be
+   collapsed.
+4. Generate independent FIFO groups from platform/account identity and
+   deduplication IDs from transient run ID plus complete job identity. Never
+   use one group for the whole queue.
+5. Add bounded attempt handling. On timeout or technical failure, release the
+   delivery immediately for retry/DLQ processing and continue the current
+   batch or next available group. Do not synchronously wait for the retry.
+6. Preserve the X-access circuit breaker only for the configured consecutive
+   failure threshold. Requeue untouched received jobs before stopping and save
+   a report; one isolated account failure MUST continue normally.
+7. Test B timeout/failure followed by C and D progress, same account for two
+   companies, duplicate delivery, receive limits, DLQ, circuit-breaker handoff,
+   and worker-lock contention.
 
-### Phase 3 — Route discovery lanes through SQS
+### Phase 3 — Pipeline and X adapter integration
 
-1. Run every configured X term with `XPostSearcher` and send each author URL;
-   do not construct a global ranking pool.
-2. Keep public discovery: deduplicate canonical article URLs, stable IDs,
-   batch article filtering (50), one-worker article fetch, URL extraction, and
-   common queue submission.
-3. A public-lane failure logs degraded state but must not stop X discovery.
+1. Pass company and platform context from each queue message into fetching,
+   classification, relevance, evaluation, persistence, metrics, and reporting.
+2. Adapt current X profile extraction and recent-post results into the common
+   profile and platform-data shape without changing X parsing behavior.
+3. Keep browser work sequential, but apply the attempt timeout to profile,
+   timeline, and relationship fetches. Ensure a failed attempt cannot trigger
+   an in-process retry loop that holds later jobs.
+4. Batch only valid fetched profiles for name classification and embeddings;
+   persist each eligible relationship before acknowledging its job.
+5. Filter leaderboards and exports by company and platform. Update reports to
+   identify company, platform, account ID, current handle, and timeout/retry
+   outcomes.
+6. Keep X public discovery and optional snowball on the X queue. Queue
+   relationship accounts with the same company/platform context and do not add
+   source bonuses.
 
-### Phase 4 — Opt-in snowball
+### Phase 4 — Non-destructive migration
 
-1. Add fixture-tested extraction from relevant mentions, outbound quote cards,
-   and Following pages.
-2. Only when snowball is enabled and hybrid relevance meets the 0.45 threshold,
-   normalize and submit found URLs via the existing producer. Final score does
-   not control snowball expansion.
-3. Apply a Following scroll safety budget; report incompleteness and store no
-   cursor or parent handle.
+1. Add a migration command/module that reads existing per-company candidate
+   collections and maps their source context to `company_id` and `platform=x`.
+2. Map old URL identity to the normalized account ID fallback, old profile
+   fields to `profile`, X-specific fields and posts to `platform_data`, old
+   score to `evaluation`, and old update time to `updated_at`.
+3. Upsert into the shared collection using the compound identity. Report
+   collisions and ambiguous mappings; never silently overwrite conflicting
+   source records.
+4. Convert unfinished old company queue messages into the X queue contract.
+   A source message is acknowledged only after the target message is confirmed
+   sent. Preserve source queues and collections during validation.
+5. Make migration repeatable and provide dry-run/count/sample validation for
+   source records, target records, queue handoffs, and duplicate identities.
+6. Retire old collections and queues only after an explicit validation step;
+   keep rollback instructions in the migration documentation.
 
-### Phase 5 — Queue progress hardening
+### Phase 5 — Verification and rollout
 
-1. Implement the per-profile FIFO group key and accept legacy company-group
-   messages until they drain; the queue body and names remain unchanged.
-2. Hold the global local X-worker lock across discovery and consumption, and
-   verify that a competing process fails before browser or queue work begins.
-3. Keep polling while queue depth is non-zero but all remaining work is
-   temporarily invisible; complete only once the main queue is drained, while
-   leaving bounded technical retries to SQS/DLQ. The only ordinary exception is
-   a reported three-consecutive-failure X-access circuit-breaker stop; later
-   received work is explicitly requeued for `--resume` before it stops. A
-   normal discovery command refuses a non-empty company queue, so no queued
-   work is consumed without the explicit resume flag.
-4. Isolate incomplete classifier output to the unresolved URLs and log the
-   affected handles, rather than retrying an otherwise valid receive batch.
-5. Use the fast-fail retry budget: two local X attempts in one SQS delivery,
-   then immediate redrive with one maximum SQS receive. Verify that no profile
-   receives a third X fetch and that later profiles in the same batch continue.
-6. Save one JSON report under `logs/` on every run end. It contains a
-   handle-only funnel: source-unique counts and overlap, fresh skips, business
-   rejections, low-relevance/eligible scores, and technical retry reasons.
-   Verify a three-consecutive-failure stop fetches only those three URLs,
-   safely requeues later received work, and records the later handles as
-   deferred-for-manual-resume retries.
-7. Emit a concise console run diary: source keyword start/result lines,
-   discovery and queue-submission summaries, batch boundaries, and per-handle
-   fetch/classification/evaluation/scoring/persistence/rejection/retry states.
-   Preserve sequential browser work and batched model calls.
+1. Run unit and fixture tests for storage, queueing, adapters, migration,
+   relevance, scoring, and pipeline boundaries.
+2. Run LocalStack tests for independent FIFO groups, immediate retry release,
+   DLQ, circuit-breaker requeue, and continued progress after B fails.
+3. Run a migration rehearsal, rerun it, compare source/target counts, and
+   inspect sampled records and queue messages.
+4. Run a small authenticated X smoke test and confirm one browser worker,
+   shared target collection, company-filtered leaderboard, and timeout metrics.
+5. Do not enable TikTok or Instagram consumption until their adapters provide
+   the same account, profile, platform-data, queue, and evaluation contracts.
 
 ## Rollout and Verification
 
-1. Compare new relevance with saved synchronous outputs.
-2. Validate local queue stop/restart, fast-fail DLQ redrive, three-failure
-   X-access stop/report and safe requeue, profile-group progress,
-   legacy-message compatibility, worker-lock contention, a producer-side
-   fresh-candidate skip, stale-candidate refresh, and single-document upsert.
-3. Run a small authenticated X test and confirm one browser worker plus batched
-   classifier calls; verify one retrying profile does not stall unrelated URLs.
-4. Enable X then public discovery; confirm no cap discards sent URLs.
-5. Keep snowball off until queue metrics and leaderboard quality are stable.
+The safe rollout order is:
+
+```text
+new schema/indexes
+      ↓
+shared X queue in shadow/validation mode
+      ↓
+repeatable source migration
+      ↓
+sample/count verification
+      ↓
+explicit cutover
+      ↓
+old collection/queue retirement
+```
+
+Success requires that no source record or unfinished queue work is silently
+lost, the same account can be evaluated for multiple companies, B's timeout or
+failure does not prevent C and D from progressing, and all X browser actions
+remain inside the single-worker lock.
 
 ## Complexity Tracking
 
-No constitution violations. LocalStack SQS and MongoDB serve different required
-lifecycles: transient retriable work and permanent current leaderboard data.
+No constitution violations. The added platform adapter and migration boundary
+are required by the agreed shared collection and per-platform queue decisions.
+They are limited to stable contracts and X implementation; TikTok and
+Instagram retrieval remain deferred.

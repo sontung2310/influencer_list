@@ -1,39 +1,50 @@
 # CLI and Configuration Contract
 
-## Required inputs
+## Required Inputs
 
 ```text
---company-name <name>
+--company-id <stable-id>
+--company-name <display-name>
 --company-domain <domain>
 --company-summary <summary>
+--platform x
 --related-terms <term[,term...]>
 ```
 
-`--company-summary` is used only for local semantic similarity. `--related-terms`
-is used for X discovery and deterministic lexical overlap.
+`company_id` is the immutable identity used in MongoDB and queue messages.
+`company_name` is a display value and may change. The initial supported
+platform is `x`; `instagram` and `tiktok` are reserved for later adapters.
 
-## Optional thresholds and controls
+## Optional Thresholds and Controls
 
 ```text
 --minimum-followers 10000
 --minimum-relevance-score 0.20
 --good-hybrid-relevance-threshold 0.45
+--account-attempt-timeout-seconds 30
 --enable-snowball
+--resume
 ```
 
-Snowball defaults to disabled. Browser concurrency is fixed at one.
+Snowball defaults to disabled. X browser concurrency remains fixed at one.
+The account-attempt timeout applies to profile, recent-content, and
+relationship retrieval stages and releases failed work without an in-process
+retry wait.
 
-## Environment configuration
+## Environment Configuration
 
 ```text
+MONGODB_URL=mongodb://localhost:27017/influencer_discovery
 SQS_ENDPOINT_URL=http://localhost:4566
-SQS_QUEUE_NAME=<company-slug>-profile-urls.fifo
+SQS_QUEUE_NAME=x-profile-jobs.fifo
 SQS_VISIBILITY_TIMEOUT_SECONDS=180
 SQS_RECEIVE_BATCH_SIZE=10
 SQS_RECEIVE_WAIT_TIME_SECONDS=2
 SQS_IDLE_POLL_SECONDS=5
 SQS_MAX_RECEIVE_COUNT=1
+ACCOUNT_ATTEMPT_TIMEOUT_SECONDS=30
 PLAYWRIGHT_CONCURRENCY=1
+X_WORKER_LOCK_PATH=/tmp/x-influencer-discovery.x-worker.lock
 X_FETCH_LOG_DIR=logs
 X_ACCESS_FAILURE_STREAK_LIMIT=3
 MINIMUM_FOLLOWERS=10000
@@ -43,13 +54,29 @@ GOOD_HYBRID_RELEVANCE_THRESHOLD=0.45
 COMPANY_SUMMARY=<summary>
 ```
 
-Existing X session, MongoDB, local classifier, embedding, and article-filter
-settings continue to apply. `EMBEDDING_ENABLED` must remain `true` for a
-durable run so semantic relevance is not silently omitted. `X_FETCH_LOG_DIR`
-defaults to `logs`; every run writes one URL/error report there, including a
-controlled X-access stop. `X_ACCESS_FAILURE_STREAK_LIMIT` defaults to `3` and
-must not exceed `SQS_RECEIVE_BATCH_SIZE`.
+`SQS_QUEUE_NAME` must match the selected platform queue. Queue provisioning is
+per platform, not per company. Existing company queue names are accepted only
+by the migration or compatibility path.
 
-`run --resume` drains pending company queue work without producing discovery
-sources. A normal `run` refuses a non-empty company queue and tells the
-operator to use `--resume`; no process restarts it automatically.
+`run --resume` consumes pending work from the selected platform queue without
+starting new discovery sources. A normal run refuses a non-empty queue unless
+the operator explicitly requests resume. No automatic process restart is
+permitted.
+
+## Migration Command Contract
+
+The migration workflow MUST accept a source company collection or source queue
+mapping and a target platform. It MUST report:
+
+```text
+source records
+target inserted
+target updated
+target identity collisions
+source messages inspected
+target messages sent
+source messages acknowledged
+validation status
+```
+
+Source data and messages remain recoverable until validation succeeds.
