@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import math
-import re
-
 from .models import ScoreBreakdown, ScoredInfluencer, XProfile
-from .querying import query_expansions, query_terms, term_matches_text
+from .relevance import hybrid_relevance
 from .x_profile_posts import build_engagement_metrics, engagement_score, recent_activity_score
 
 def follower_score(count: int | None, max_score: int = 30) -> int:
@@ -48,51 +46,20 @@ def topic_relevance_score(
     recent_posts: list[dict] | None = None,
     topic_terms: list[str] | None = None,
 ) -> tuple[int, list[str]]:
-    # Page titles mostly mirror mutable display names. Ground relevance in the
-    # account's self-described bio, rather than a label such as "AI expert".
-    text = (profile.bio or "").lower()
-    post_text = " ".join(str(post.get("text") or "") for post in recent_posts or []).lower()
-    variants = query_expansions(query)
-    terms = query_terms(query)
-    if re.fullmatch(r"[A-Za-z]\s*[&/]\s*[A-Za-z]", query.strip()):
-        # A literal two-initial match is too ambiguous (for example, names or
-        # fandom tags that happen to contain F&B). Require a semantic expansion.
-        terms.discard(query.strip().lower())
-    hits = sorted({
-        term for term in terms
-        if term and term_matches_text(term, text)
-    })
-    original = query.strip().lower()
-    lexical = 0.0
-    if original and term_matches_text(original, text):
-        lexical = 1.0
-    elif any(variant.lower() != original and term_matches_text(variant, text) for variant in variants):
-        lexical = 0.8
-    elif hits:
-        lexical = min(0.65, 0.35 + 0.15 * len(hits))
-
-    # Similarities from normalized MiniLM embeddings are usually in [-1, 1].
-    # Convert the useful 0.20–0.80 range to a simple 0–1 score.
-    semantic = 0.0
-    if embedding_similarity is not None:
-        semantic = min(1.0, max(0.0, (embedding_similarity - 0.20) / 0.60))
-    supplied_terms = topic_terms or [query]
-    post_hits = [term for term in supplied_terms if term_matches_text(term, post_text)]
-    post_lexical = min(1.0, len(post_hits) / max(1, min(3, len(supplied_terms))))
-    # A matching post can raise relevance beyond the bio signal. The detailed
-    # pipeline applies the stronger post weighting when it builds its BM25 doc.
-    lexical = max(lexical, post_lexical)
-    hybrid = 0.60 * lexical + 0.40 * semantic
-    score = round(30 * hybrid)
+    relevance = hybrid_relevance(
+        profile.bio or "", recent_posts or [], topic_terms or [query], semantic_similarity=embedding_similarity
+    )
+    score = round(40 * relevance["hybrid_relevance"])
     evidence = []
     if profile.bio:
         evidence.append(f"Public X bio: {profile.bio[:220]}")
-    if hits:
-        evidence.append("Public X bio contains query terms: " + ", ".join(hits[:8]))
+    if relevance["bio_hits"]:
+        evidence.append("Public X bio contains related terms: " + ", ".join(relevance["bio_hits"][:8]))
     if embedding_similarity is not None:
-        evidence.append(f"Local semantic similarity: {embedding_similarity:.2f}")
+        evidence.append(f"Normalized local semantic similarity: {relevance['semantic_similarity']:.2f}")
+    post_hits = sorted({hit for hits in relevance["post_hits"] for hit in hits})
     if post_hits:
-        evidence.append("Recent X posts match topic terms: " + ", ".join(post_hits[:8]))
+        evidence.append("Recent X posts contain related terms: " + ", ".join(post_hits[:8]))
     return score, evidence
 
 
@@ -104,8 +71,6 @@ def score_candidate(
     account_label: str | None = None,
     embedding_similarity: float | None = None,
     topic_terms: list[str] | None = None,
-    person_confidence: int | None = None,
-    planned_weights: bool = False,
 ) -> ScoredInfluencer:
     account_type = classify_account(profile, llm_label=account_label)
     topic_score, evidence = topic_relevance_score(
@@ -115,24 +80,16 @@ def score_candidate(
         recent_posts=recent_posts,
         topic_terms=topic_terms,
     )
-    # Authority comes only from public-source consensus: how many independent
-    # pages/search results mention the handle. No manual topic-specific boosts.
-    authority = min(10 if planned_weights else 20, (0 if planned_weights else 5) + source_count * 3)
+    # This is run-local appearance frequency, not a discovery-source authority
+    # bonus. It does not affect relevance or eligibility.
+    frequency = min(10, max(0, source_count) * 2)
     if source_count:
-        evidence.append(f"Discovered in {source_count} public source(s).")
-    # A sparse bio should not automatically exclude a very large individual
-    # account already included by a topical source list (for example, a
-    # podcast host who discusses the topic without stating it in the bio).
-    if topic_score < 8 and source_count and (profile.followers.estimated or 0) >= 1_000_000:
-        topic_score = 8
-        evidence.append("High-follower profile listed by a topical source; retained for ranking.")
-    fscore = follower_score(profile.followers.estimated, max_score=15 if planned_weights else 30)
+        evidence.append(f"Appeared {source_count} time(s) during this run.")
+    fscore = follower_score(profile.followers.estimated, max_score=20)
     engagement_metrics = build_engagement_metrics(recent_posts or [], follower_estimate=profile.followers.estimated)
-    recent = recent_activity_score(profile.recent_activity, max_score=15 if planned_weights else 10)
-    eng = engagement_score(engagement_metrics, max_score=20 if planned_weights else 10)
-    confidence_points = person_confidence if person_confidence is not None else ((5 if account_label == "person_name" else 2) if planned_weights else 0)
-    confidence_points = min(5, max(0, confidence_points))
-    total = topic_score + authority + fscore + recent + eng + confidence_points
+    recent = recent_activity_score(profile.recent_activity, max_score=15)
+    eng = engagement_score(engagement_metrics, max_score=15)
+    total = topic_score + frequency + fscore + recent + eng
     return ScoredInfluencer(
         rank=0,
         name=profile.name,
@@ -151,11 +108,10 @@ def score_candidate(
         discovery_sources=profile.discovery_sources,
         score_breakdown=ScoreBreakdown(
             topic_relevance=topic_score,
-            authority=authority,
+            frequently_appeared=frequency,
             followers=fscore,
             recent_activity=recent,
             engagement=eng,
-            person_confidence=confidence_points,
             total=total,
         ),
         confidence="high" if source_count >= 3 and profile.bio else "medium",

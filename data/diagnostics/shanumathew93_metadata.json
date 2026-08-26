@@ -1,0 +1,173 @@
+{
+  "generated_at": "2026-08-23T14:17:14.577480+00:00",
+  "session_configured": true,
+  "query_search": null,
+  "profiles_requested": [
+    "https://x.com/shanumathew93"
+  ],
+  "profiles": [
+    {
+      "profile_url": "https://x.com/shanumathew93",
+      "profile_page": {
+        "status": "ok",
+        "requested_url": "https://x.com/shanumathew93",
+        "final_url": "https://x.com/shanumathew93",
+        "http_status": 200,
+        "page_title": "Shanu Mathew (@ShanuMathew93) / X",
+        "response_problem": null,
+        "session_configured": true,
+        "session_cookie_count": 1,
+        "identity_markers": {
+          "og_url": null,
+          "has_requested_handle": true,
+          "login_or_sign_in_visible": false,
+          "challenge_or_error_visible": false
+        },
+        "follower_surface": {
+          "followers_label_visible": true,
+          "parsed_follower_value": "34K",
+          "following_label_visible": true,
+          "parsed_following_value": "2,066",
+          "rendered_link_samples": [
+            {
+              "text": "34K Followers",
+              "href": "/ShanuMathew93/verified_followers",
+              "aria_label": null
+            }
+          ]
+        },
+        "profile_dom_surface": {
+          "bio": [
+            "Energy Abundance, AI Power & Data Centers, NBA, & Rap posts. PM equities. Prior: HY credit, ibanking. All views expressed = personal. No investment advice. DYOR"
+          ],
+          "canonical_urls": [
+            "https://x.com/shanumathew93"
+          ],
+          "avatar_images": [],
+          "user_avatar_images": [
+            {
+              "src": "https://abs.twimg.com/sticky/default_profile_images/default_profile_normal.png",
+              "raw_src": "https://abs.twimg.com/sticky/default_profile_images/default_profile_normal.png",
+              "srcset": null,
+              "alt": "Tony Bui"
+            },
+            {
+              "src": "https://pbs.twimg.com/profile_images/1907906737488719872/8hpjyBoH_200x200.jpg",
+              "raw_src": "https://pbs.twimg.com/profile_images/1907906737488719872/8hpjyBoH_200x200.jpg",
+              "srcset": null,
+              "alt": "Opens profile photo"
+            },
+            {
+              "src": "https://pbs.twimg.com/profile_images/1820716712234303489/9GpKDZjq_mini.jpg",
+              "raw_src": "https://pbs.twimg.com/profile_images/1820716712234303489/9GpKDZjq_mini.jpg",
+              "srcset": null,
+              "alt": null
+            },
+            {
+              "src": "https://pbs.twimg.com/profile_images/1907906737488719872/8hpjyBoH_normal.jpg",
+              "raw_src": "https://pbs.twimg.com/profile_images/1907906737488719872/8hpjyBoH_normal.jpg",
+              "srcset": null,
+              "alt": null
+            },
+            {
+              "src": "https://pbs.twimg.com/profile_images/1918970926668054530/fy-ZsgJ7_mini.jpg",
+              "raw_src": "https://pbs.twimg.com/profile_images/1918970926668054530/fy-ZsgJ7_mini.jpg",
+              "srcset": null,
+              "alt": null
+            }
+          ]
+        }
+      },
+      "profile_parse": {
+        "status": "ok",
+        "profile": {
+          "name": "Shanu Mathew",
+          "handle": "shanumathew93",
+          "profile_url": "https://x.com/shanumathew93",
+          "bio": null,
+          "profile_img_url": "https://abs.twimg.com/rweb/ssr/default/v2/og/image.png",
+          "followers": {
+            "raw": "34K",
+            "estimated": 34000
+          },
+          "following": {
+            "raw": "2,066",
+            "estimated": 2066
+          },
+          "source_status": "ok",
+          "title": "Shanu Mathew (@ShanuMathew93) / X",
+          "recent_activity": {
+            "status": "unknown_unverified_static_timestamp",
+            "latest_visible_post_at": null,
+            "evidence": "Static public X HTML exposed timestamp 2026-08-23T13:26:28.000Z, but it was not verified as the profile owner's non-pinned post."
+          },
+          "discovery_sources": [],
+          "error": null
+        }
+      },
+      "recent_posts": {
+        "status": "ok",
+        "count": 5,
+        "items": [
+          {
+            "url": "https://x.com/ShanuMathew93/status/2091517431537611070",
+            "created_at": "2026-08-23T13:26:28.000Z",
+            "text": "Shanu Mathew\n@ShanuMathew93\n·\n50m\nBuckle up\nQuote\nroon\n@tszzl\n·\n11h\nthere will be a steady ramp of such events x.com/tony_diver/sta…\n2\n1.3K",
+            "likes": 2,
+            "reposts": 0,
+            "replies": 0,
+            "views": 1334,
+            "is_pinned": false
+          },
+          {
+            "url": "https://x.com/ShanuMathew93/status/2091504669805744518",
+            "created_at": "2026-08-23T12:35:46.000Z",
+            "text": "Shanu Mathew\n@ShanuMathew93\n·\n1h\nI think once people and the companies deliver see persistent, ambient, and proactive AI cheaply is when usage will explode\n\nEveryone can get used to coming to their devices with a laundry list of tasks done, suggestions to streamline their day, and a recap of things they need to\nShow more\nQuote\nMatthew Berman\n@MatthewBerman\n·\n17h\nTruly ambient AI will feel like absolute magic.\n1\n6\n1.6K",
+            "likes": 6,
+            "reposts": 1,
+            "replies": 0,
+            "views": 1614,
+            "is_pinned": false
+          },
+          {
+            "url": "https://x.com/ShanuMathew93/status/2091488371122020640",
+            "created_at": "2026-08-23T11:31:00.000Z",
+            "text": "Shanu Mathew\n@ShanuMathew93\n·\n2h\nData Center Dynamics reported that TVA approved a dedicated rate structure for data centers. Removing them from the manufacturing service class raises power charges by roughly 10%. Existing customers transition over the next three fiscal years; new projects face capacity\nShow more\n4\n6\n1.5K",
+            "likes": 6,
+            "reposts": 4,
+            "replies": 0,
+            "views": 1527,
+            "is_pinned": false
+          },
+          {
+            "url": "https://x.com/ShanuMathew93/status/2091468753301061858",
+            "created_at": "2026-08-23T10:13:03.000Z",
+            "text": "Shanu Mathew\n@ShanuMathew93\n·\n4h\nWe take everything too far\n\nEdition: run clubs\n3\n1.7K",
+            "likes": 3,
+            "reposts": 0,
+            "replies": 0,
+            "views": 1745,
+            "is_pinned": false
+          },
+          {
+            "url": "https://x.com/ShanuMathew93/status/2091467365875605882",
+            "created_at": "2026-08-23T10:07:32.000Z",
+            "text": "Shanu Mathew\n@ShanuMathew93\n·\n4h\nCyber will lead and justify most bleeding edge frontier AI research\nQuote\nSriram Krishnan\n@sriramk\n·\n21h\nhard to overstate the demand for cyber defense solutions at various nation state/large enterprises. \n\nfrom Mythos/Fable/OAI-HF, these past few months have really energized this idea we need a totally different set of solutions.\n1\n5\n1.8K",
+            "likes": 5,
+            "reposts": 1,
+            "replies": 0,
+            "views": 1854,
+            "is_pinned": false
+          }
+        ]
+      },
+      "diagnosis": "Profile and timeline fetching completed successfully."
+    }
+  ],
+  "summary": {
+    "requested": 1,
+    "profile_pages_ok": 1,
+    "profiles_parsed": 1,
+    "timelines_fetched": 1
+  }
+}

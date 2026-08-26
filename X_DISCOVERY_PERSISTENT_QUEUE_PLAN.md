@@ -1,751 +1,599 @@
-# Persistent, Company-Specific X Influencer Discovery Plan
+# X Influencer Discovery: LocalStack SQS and One-Collection Plan
 
-## 1. Objective
+## Goal
 
-For one company, build a discovery pipeline that continually finds as many
-plausible X influencer candidates as possible, while applying the **existing**
-ranking pipeline to decide which candidates are good.
-
-The pipeline must avoid two common failures:
-
-1. Reprocessing the same handle many times inside one exploration run because
-   it was found by several keywords or graph paths.
-2. Treating a person as irrelevant to Company C merely because they were
-   already evaluated for Company B.
-
-The company is the unit of evaluation. The same X handle can have different
-evidence, relevance, and score for different companies.
-
-## 2. Core Principles
-
-### 2.1 Discovery is broad; judgement is shared
-
-Keyword searches, mentions, quote-posts, public lists, and (later) social
-graph lists are only ways to discover a handle. They do not each receive their
-own ranker.
-
-Every discovered handle enters the same company-specific pipeline:
+For one company, continually discover potential X influencers, evaluate each candidate independently, and maintain a leaderboard.
 
 ```text
-discover handle
-  -> normalize and deduplicate for this company/run
-  -> fetch profile and recent posts
-  -> existing eligibility checks
-  -> existing soft ranking / processing priority
-  -> existing BM25 + semantic + influencer score breakdown
-  -> persist result
+MongoDB = permanent company leaderboard data
+LocalStack SQS = temporary work queue of X profile URLs
 ```
 
-The existing final score remains the authority for deciding whether a person is
-strong enough to be used for graph expansion. There is no `seed_score`.
-
-### 2.2 Candidate separation is company-specific
-
-`@person_a` may be a strong influencer for Company B but weak for Company C.
-Therefore candidate data is keyed by:
+Each company has one MongoDB collection, for example:
 
 ```text
-(company_id, platform, normalized_handle)
+Database: influencer_discovery
+Collection: marketing_eye_candidates
 ```
 
-not by handle alone.
+The collection stores profile data and latest final score only. It does not store discovery evidence, parent accounts, eligibility outcomes, or score history.
 
-For example:
+## Design Principles
 
-```text
-Company B + X + person_a -> score 86 for Company B's terms
-Company C + X + person_a -> score 42 for Company C's terms
-```
+### Fresh eligible evaluation, no duplicate record
 
-Both records must exist independently.
+Before a discovery source submits a known X profile, it checks its current
+eligible MongoDB document. If `updated_at` is within the 24-hour freshness
+interval, it does not submit the URL; otherwise fresh profile data, five recent
+posts, and final score replace the previous values in the same MongoDB document.
+Ineligible profiles are not stored and are evaluated whenever rediscovered. A
+message already in the queue is processed normally, even if its document became
+fresh after it was sent.
 
-### 2.3 Deduplicate within a run, not permanently across runs
+Within one run, the producer keeps a normalized-URL set and SQS FIFO uses the
+run-scoped URL-derived deduplication ID. This prevents repeated queueing when
+multiple keywords, public sources, or snowball paths discover the same person.
 
-The intended behaviour is:
+### Broad discovery, one judgement process
 
-```text
-Same run:
-  A handle found by five keywords and three graph paths -> one candidate job.
+X keyword searches, public articles, mentions, quote targets, and Following
+pages are discovery sources only. They all produce the same X profile URL
+message and enter the same SQS queue. No source has a separate ranker or
+automatic score bonus.
 
-Future run:
-  A handle found again -> update evidence and allow a new evaluation.
-```
+### Operational budgets are not candidate caps
 
-The database is a history and operational queue. It is not a permanent
-blacklist of previously seen handles.
+Browser scroll limits, one-worker execution, SQS receive size, and classifier
+batch size are safety controls. They may slow work, but they must never delete
+URLs already sent to SQS.
 
-### 2.4 Persistent queue, not a one-shot capped batch
+## Current Codebase and Cap Changes
 
-The system should collect all discovered candidates and persist them. It may
-process them slowly because Playwright/X browsing is rate-limited, but it must
-not silently discard candidates merely because the current run has already
-seen a fixed number.
+The existing project already provides most of the required building blocks:
 
-Processing limits are permitted as operational budgets; candidate caps are not.
-
-For example, a run may process 200 profiles, then leave 800 safely queued for
-later. This is different from taking only the first 200 and losing the other
-800.
-
-## 3. Current Codebase: Relevant Starting Point
-
-The current implementation already provides the main components:
-
-| Current component | Location | Existing responsibility |
+| Component | Existing location | Use in the new workflow |
 | --- | --- | --- |
-| X keyword discovery | `x_influencer_discovery/x_post_search.py` | Authenticated Playwright search of X Latest posts. |
-| Profile extraction | `x_influencer_discovery/browser.py`, `extractors.py` | Fetch and parse a public X profile. |
-| Recent-post extraction | `x_influencer_discovery/x_profile_posts.py` | Read recent non-pinned posts and visible engagement. |
-| Candidate/evidence model | `x_influencer_discovery/discovery.py`, `models.py` | Merge a handle's discovery evidence. |
-| Existing scoring | `x_influencer_discovery/pipeline.py`, `scoring.py` | Soft priority, then BM25, local semantic relevance, follower/activity/engagement/person confidence. |
-| Persistence | `x_influencer_discovery/storage.py` | Save JSON and optionally write a whole run to MongoDB. |
+| X Latest search | x_post_search.py | Discover authors from each configured keyword. |
+| Public discovery | discovery.py | Search public articles, filter links, and extract X handles. |
+| Profile fetch | browser.py, extractors.py | Fetch and parse public X profile data. |
+| Recent-post fetch | x_profile_posts.py | Fetch five authored, non-pinned recent posts and visible engagement. |
+| Local embeddings | embeddings.py | Calculate company-summary-to-candidate semantic similarity. |
+| Name classifier | local_classifier.py, llm.py | Classify a fetched batch as individual or organisation. |
+| Follower/activity/engagement scoring | scoring.py, x_profile_posts.py | Reuse existing deterministic influencer signals. |
+| Mongo configuration and JSON output | storage.py | Replace whole-run insertion with candidate upserts; retain JSON export. |
 
-The current settings contain discovery/final-ranking caps, including:
+Remove permanent candidate truncation:
 
 ```text
-x_topic_query_count = 6
-x_authors_per_query = 20
-public_candidate_cap = 240
-total_candidate_cap = 360
-detailed_ranking_pool = 50
+public_candidate_cap
+total_candidate_cap
+detailed_ranking_pool
 ```
 
-Those make sense for a short synchronous run, but they prevent discovery from
-compounding. The persistent-queue implementation will replace them as final
-truncation points.
+Retain and make explicit browser safety settings:
 
-## 4. Scope of the First Version
+```text
+x_max_scrolls_per_query
+x_authors_per_query
+SQS_RECEIVE_BATCH_SIZE
+PLAYWRIGHT_CONCURRENCY=1
+```
 
-Build only for one company and X, using the existing authenticated Playwright
-browser session. Do not introduce the X API as a dependency.
+If a search reaches a scroll limit, log that exploration was incomplete. Do not
+treat that limit as a reason to discard URLs already extracted.
 
-Initial discovery sources:
 
-1. Existing X Latest keyword search.
-2. Existing public web/list discovery, if retained.
-3. Mentions in relevant recent posts from already-qualified candidates.
-4. Quote-post relationships in relevant recent posts from already-qualified
-   candidates.
-
-Explicitly out of scope for the first version:
-
-- Crawling complete follower lists.
-- Crawling complete following lists.
-- A new seed score or a second ranking model.
-- LLM-based judgement of who is a seed.
-- Multi-company scheduling or cross-company profile caching.
-
-## 5. Company Configuration
-
-Create one configuration document or file for the first company. It should
-contain business context and discovery terms only; it must not contain manual
-lists of preferred influencer handles.
-
-Example:
+## Inputs
 
 ```json
 {
-  "company_id": "robotic-marketer",
-  "company_name": "Robotic Marketer",
-  "company_domain": "roboticmarketer.com",
-  "platform": "X",
-  "field": "Martech",
+  "company_name": "Marketing Eye",
+  "company_domain": "marketingeye.com.au",
+  "company_summary": "User-supplied summarized company bio.",
   "related_terms": [
-    "marketing technology",
-    "marketing automation",
-    "AI marketing",
     "B2B marketing",
-    "demand generation",
-    "marketing operations",
-    "growth marketing",
-    "customer data platform",
-    "CRM",
-    "go-to-market",
     "marketing strategy",
-    "digital marketing",
-    "content marketing",
-    "brand strategy",
-    "marketing analytics",
-    "marketing leadership",
-    "CMO",
-    "marketing newsletter",
-    "marketing podcast",
-    "marketing trends"
+    "fractional CMO",
+    "lead generation",
+    "AI marketing"
   ],
-  "graph_expansion_min_total": 70
+  "minimum_followers": 10000,
+  "minimum_relevance_score": 0.20,
+  "good_hybrid_relevance_threshold": 0.45,
+  "snowball_enabled": false
 }
 ```
 
-The terms should later be managed in the application/database, rather than
-being hard-coded in Python.
 
-### 5.1 Keyword groups
+| Input | Purpose |
+| --- | --- |
+| --related-terms | Explicit keyword list for X discovery and lexical overlap. |
+| --company-summary | User-supplied company bio for semantic similarity. |
 
-The list should deliberately cover different routes into the same audience:
+No LLM or extra NLP model is used to extract terms from the company summary.
 
-| Group | Purpose | Example terms |
-| --- | --- | --- |
-| Core field | Direct experts | Martech, marketing technology, marketing automation |
-| Buyer role | People the company wants to influence | CMO, demand generation, marketing operations |
-| Problems | Practitioners who discuss the pain being solved | lead generation, campaign performance, content operations |
-| Adjacent expertise | Strong relevant neighbours who may not use the core label | B2B SaaS, AI marketing, CRM, CDP |
-| Creator intent | People who actively publish expertise | marketing newsletter, marketing podcast, marketing playbook |
+## Workflow
 
-This broadens recall without making the ranking rules looser.
+```mermaid
+flowchart TD
+    I[Company summary + related terms] --> X[X Latest keyword searches]
+    I --> PS[Public-search queries]
+    PS --> AF[Batch article URL filtering]
+    AF --> PA[Fetch qualified public articles]
+    X --> U[Normalize X profile URL]
+    PA --> U
+    U --> Q[LocalStack SQS FIFO queue: profile URL]
+    Q --> W[One Playwright worker: receive URL batch]
+    W --> F[Fetch each profile and five recent posts sequentially]
+    F --> N[Batch name classification]
+    N --> E[Eligibility checks]
+    E --> R[Independent relevance and final score]
+    R --> M[(MongoDB company collection: profile + final score)]
+    M --> L[Leaderboard]
+    R --> G{Snowball enabled and score good enough?}
+    G -- Yes --> SE[Explore mentions, quote targets, and Following URLs]
+    SE --> U
+```
 
-## 6. Persistent Data Design
+The queue buffers discovery while one Playwright worker performs X actions one at a time. URLs already sent to SQS survive if the Python process stops.
 
-MongoDB is the natural initial persistence option because it is already
-optional in the project. Local JSON remains useful as a run export, but it is
-not sufficient for queue claims and run history.
+## Discovery
 
-### 6.1 `company_candidates`
+### X keywords
 
-One document per handle per company.
+Run the configured related terms, for example 20 terms, through X Latest search. Convert each discovered handle into a normalized URL such as:
 
-```javascript
+```text
+https://x.com/chiefmartec
+```
+
+Send the URL to SQS rather than immediately fetching or ranking it.
+
+### Public search
+
+Public search remains a complementary source for specialists that X Latest does not currently surface.
+
+```text
+public search queries
+  -> collect and deduplicate article URLs
+  -> existing batched LLM article-link filter
+  -> fetch qualified articles with the one Playwright worker
+  -> extract X profile URLs
+  -> send URLs to the same SQS queue
+```
+
+The article LLM is used only to filter public article links, never to rank influencers.
+
+
+Public search is processed as a complete lane rather than one article at a time:
+
+```text
+run all public-search queries
+  -> collect title, snippet, URL, and matched related term
+  -> deduplicate by canonical article URL
+  -> assign stable IDs to unique articles
+  -> call the existing ArticleLinkFilter in batches of 50 URLs/titles
+  -> fetch retained articles with the one Playwright worker
+  -> extract visible X handles/profile URLs
+  -> send each URL to SQS
+```
+
+A URL found by several public queries is filtered and fetched once. It can still
+contribute only one profile URL message because the URL is normalized before
+queueing. If article filtering fails, mark the public lane degraded and continue
+X keyword discovery; do not stop the whole pipeline.
+
+
+### Optional snowball
+
+Snowball is disabled by default:
+
+```text
+--enable-snowball
+```
+
+When enabled, a candidate expands only when their independently calculated
+hybrid topic relevance reaches `good_hybrid_relevance_threshold` (0.45).
+Final score does not control snowball expansion.
+
+The worker extracts profile URLs from:
+
+1. Accounts mentioned in relevant recent posts.
+2. Outbound quote-post targets in relevant recent posts.
+3. Accounts on the candidate's Following page.
+
+Every discovered URL enters the same SQS queue. Parent-account information is not retained.
+
+Following lists can be large. Under the one-collection constraint, Following crawling is best-effort in each run. Every extracted URL is queued, but exact crawl-resume progress is intentionally not stored.
+
+## LocalStack SQS FIFO Queue
+
+Use one FIFO queue per company, for example:
+
+```text
+marketing-eye-profile-urls.fifo
+```
+
+Run LocalStack with PERSISTENCE=1 and a durable LocalStack volume so queued messages survive LocalStack restarts.
+
+### Message design
+
+The body contains only the normalized X profile URL:
+
+```json
 {
-  _id: ObjectId,
-  company_id: "robotic-marketer",
-  platform: "X",
-  normalized_handle: "chiefmartec",
-  handle: "chiefmartec",
-
-  status: "queued", // queued | processing | ranked | rejected | failed
-  first_seen_at: ISODate,
-  last_seen_at: ISODate,
-  last_run_id: "run_...",
-  last_ranked_at: ISODate,
-
-  matched_terms: ["Martech", "marketing automation"],
-  discovery_methods: ["x_keyword", "graph_mention"],
-  graph_parent_handles: ["another_creator"],
-  discovery_evidence: [/* CandidateEvidence-like records */],
-
-  latest_profile: {/* serialised XProfile */},
-  latest_recent_posts: [/* visible recent X posts */],
-  latest_score_breakdown: {
-    topic_relevance: 31,
-    authority: 8,
-    followers: 14,
-    recent_activity: 8,
-    engagement: 4,
-    person_confidence: 5,
-    total: 70
-  },
-  latest_rank: 12,
-  latest_outcome: "ranked", // ranked | rejected + rejection reason
-  rejection_reason: null,
-
-  processing: {
-    claimed_by: null,
-    claimed_at: null,
-    attempts: 1,
-    last_error: null
-  }
+  "profile_url": "https://x.com/chiefmartec"
 }
 ```
 
-Required indexes:
+When sending:
+
+```text
+MessageGroupId         = <company-slug>
+MessageDeduplicationId = SHA-256(transient run ID + ":" + normalized profile URL)
+```
+
+The URL is enough to fetch handle, bio, image URL, followers, following, and five recent posts. Snowball uses the same message shape.
+The transient run ID is producer-local, stays out of the message body and
+MongoDB, and changes between runs so FIFO's five-minute deduplication window
+does not suppress a requested queue delivery; the producer decides whether a
+newly discovered eligible profile needs a refresh before it sends the URL.
+Existing in-flight messages remain compatible: the URL-only body and company
+message group are unchanged, and consumers never validate a deduplication ID.
+Only newly sent messages use the transient-run hash.
+The company group preserves the sole sequential X-browser worker guarantee.
+SQS can still return up to ten messages from that group in a receive batch;
+the worker processes browser work one URL at a time before batching only model
+work.
+
+### Deduplication
+
+FIFO deduplication prevents duplicate delivery of the same URL within a run's
+five-minute deduplication interval. It reduces duplicate messages when several
+keywords discover the same URL close together.
+
+It does not provide permanent deduplication. URLs can be sent again in future
+runs, which is intentional: the producer submits an eligible record again after
+its 24-hour freshness interval.
+
+The producer also keeps an in-memory set of normalized URLs for the current run. MongoDB has a unique profile_url index, so duplicate deliveries update one leaderboard record rather than creating duplicates.
+
+### Consumer, batching, and retries
+
+```text
+receive up to 10 SQS URLs
+  -> fetch each queued profile one at a time with Playwright
+  -> collect successful profiles in memory
+  -> run name classification for the batch
+  -> apply eligibility and independent scoring
+  -> upsert eligible candidate into MongoDB
+  -> delete successfully handled SQS messages
+```
+
+Initial settings:
+
+```text
+Playwright workers:       1
+SQS receive batch:        up to 10
+Visibility timeout:       15 minutes
+Maximum receive attempts: 3
+Dead-letter queue:        enabled
+```
+
+Do not delete a message before processing succeeds. If the worker stops first, SQS exposes it again after the visibility timeout. Repeated technical failures go to the dead-letter queue.
+
+## One MongoDB Collection
+
+For Marketing Eye:
+
+```text
+influencer_discovery.marketing_eye_candidates
+```
+
+One document represents one X profile:
+
+```json
+{
+  "profile_url": "https://x.com/chiefmartec",
+  "handle": "chiefmartec",
+  "profile": {
+    "name": "Scott Brinker",
+    "bio": "Analyst and advisor...",
+    "profile_img_url": "https://...",
+    "followers": 43092,
+    "following": 8892,
+    "recent_posts": [
+      { "text": "...", "created_at": "..." }
+    ]
+  },
+  "latest_final_score": 82,
+  "updated_at": "2026-08-21T..."
+}
+```
+
+Indexes:
 
 ```javascript
-db.company_candidates.createIndex(
-  { company_id: 1, platform: 1, normalized_handle: 1 },
+db.marketing_eye_candidates.createIndex(
+  { profile_url: 1 },
   { unique: true }
 )
 
-db.company_candidates.createIndex(
-  { company_id: 1, status: 1, last_seen_at: 1 }
-)
-
-db.company_candidates.createIndex(
-  { company_id: 1, "latest_score_breakdown.total": -1 }
+db.marketing_eye_candidates.createIndex(
+  { latest_final_score: -1 }
 )
 ```
 
-### 6.2 `company_runs`
+A later run updates the same profile document with fresh profile data and a new
+final score only after its 24-hour freshness interval. Sorting
+latest_final_score descending produces the leaderboard.
 
-One record per exploration invocation.
+## Batched Name Classification
 
-```javascript
-{
-  run_id: "run_2026_08_20_...",
-  company_id: "robotic-marketer",
-  started_at: ISODate,
-  completed_at: ISODate,
-  configuration_snapshot: {/* company terms and thresholds */},
-  status: "running", // running | completed | failed
-  summary: {
-    keyword_queries_completed: 20,
-    handles_discovered: 0,
-    handles_new_to_this_run: 0,
-    duplicates_in_run: 0,
-    graph_handles_discovered: 0,
-    candidates_processed: 0,
-    ranked: 0,
-    rejected: 0,
-    failed: 0,
-    queue_remaining: 0
-  }
-}
-```
-
-### 6.3 `company_candidate_events`
-
-Append-only event records make the pipeline explainable and measurable.
-
-```javascript
-{
-  company_id: "robotic-marketer",
-  run_id: "run_...",
-  normalized_handle: "examplecreator",
-  event_type: "discovered", // discovered | queued | claimed | ranked | rejected | graph_expanded
-  occurred_at: ISODate,
-  payload: {
-    discovery_method: "graph_mention",
-    parent_handle: "chiefmartec",
-    source_post_url: "https://x.com/.../status/..."
-  }
-}
-```
-
-This collection is valuable because it answers *why* a candidate entered the
-pipeline and which discovery lanes produce useful people.
-
-## 7. Queue Semantics
-
-### 7.1 Enqueue a discovered handle
-
-Every source emits a normalized handle plus evidence. The enqueue operation
-must be an upsert using the company-specific unique key.
+SQS carries URL work items, while classification remains batched:
 
 ```text
-if candidate does not exist for this company:
-  create it with status = queued
-
-if candidate exists:
-  merge evidence, discovery method, terms, and last_seen_at
-  make it eligible for this run's fresh evaluation
+receive 10 URLs
+  -> fetch profiles sequentially
+  -> collect valid profiles
+  -> LocalProfileClassifier.classify_profiles(all valid profiles)
+  -> apply labels to those profiles
 ```
 
-The current run maintains an in-memory `seen_handles` set to prevent duplicated
-enqueue attempts, but the unique database index remains the concurrency-safe
-backstop.
+This reuses the current local classifier's efficient batch inference. The model stays loaded for the worker lifetime.
 
-### 7.2 Claim work atomically
+## Eligibility
 
-The worker claims exactly one record at a time:
+Apply these checks after profile/post retrieval and batched classification:
+
+1. Profile fetch succeeds.
+2. The account is not the requesting company.
+3. Name classification does not label it as a company or organisation.
+4. Follower count is available and at least 10,000.
+5. At least one current-year post is observed.
+6. Independent hybrid topic relevance is at or above minimum_relevance_score.
+
+Ineligible messages are deleted after handling and are not added to the leaderboard collection.
+
+
+The checks have distinct purposes:
+
+| Check | Reason |
+| --- | --- |
+| Profile is available | A missing page or failed browser extraction is a technical failure, not influencer evidence. |
+| Not the requesting company | The company should not rank itself as an influencer candidate. |
+| Individual account | Remove brands, publications, products, communities, and organisations. |
+| At least 10,000 followers | Apply the chosen minimum reach requirement before ranking. |
+| Current-year post | Avoid inactive accounts even if their historic profile is strong. |
+| Minimum hybrid relevance | Remove people whose profile and recent content do not match the company. |
+
+A technical fetch failure is retried through SQS. An account that simply fails
+the business eligibility rules is acknowledged and deleted from SQS without
+being written to the leaderboard collection.
+
+
+## Independent Topic Relevance
+
+BM25 is removed. Topic relevance is calculated independently for each candidate; it never depends on other candidates or the current SQS batch.
+
+### Lexical overlap
+
+Use the supplied --related-terms list directly. Do not extract phrases from the company summary.
+
+For each candidate, compare every term against:
 
 ```text
-find one queued candidate for the company
-sort by existing processing priority / age
-atomically set status = processing and claimed_at = now
+candidate bio
+post 1
+post 2
+post 3
+post 4
+post 5
 ```
 
-Never fetch a list and mark it later; two workers could otherwise process the
-same handle.
-
-### 7.3 Recover from browser failures
-
-If a worker exits or a browser operation hangs:
+Use exact whole-word/whole-phrase matching. Assign stable weights:
 
 ```text
-processing candidate older than timeout -> return to queued
-increment attempts
-record error
+multi-word phrase: weight 3
+single-word term:  weight 1
 ```
 
-After a small number of repeated technical failures, use `failed` rather than
-`rejected`. A technical failure is not evidence that an account is a bad
-influencer.
-
-### 7.4 Fresh evaluation in a later run
-
-At the start of a new company run, previously seen candidates may be put back
-into the current evaluation flow when encountered again. Their new result
-overwrites `latest_*` fields but prior events and score snapshots remain
-available in history.
-
-An optional future optimisation is to skip profile refetching only when the
-record is very fresh. That is an efficiency optimisation, not a permanent
-deduplication policy, and should not be implemented until the basic flow works.
-
-## 8. Discovery Flow
-
-### 8.1 Keyword discovery
-
-For each company term:
-
-1. Build the existing X Latest query.
-2. Scrape visible author/post records with Playwright.
-3. Normalize every author handle.
-4. Attach an `x_keyword` evidence record.
-5. Enqueue the handle for this company.
-
-Example evidence:
-
-```json
-{
-  "type": "x_post",
-  "discovery_method": "x_keyword",
-  "query": "marketing automation",
-  "post_url": "https://x.com/example/status/123",
-  "posted_at": "2026-08-20T01:00:00Z",
-  "text": "...",
-  "likes": 250,
-  "reposts": 24,
-  "replies": 12,
-  "views": 12000
-}
-```
-
-The current `min_faves:200` query filter should be made configurable. It is a
-discovery heuristic, not a proof that an account is influential. A high value
-can miss credible niche experts; a low value increases queue volume. Begin by
-recording the value used per run so its impact can be measured.
-
-### 8.2 Public web/list discovery
-
-The existing public-search lane can remain as a complementary source because
-it finds established people whom X's latest search does not surface. It should
-also enqueue all extracted handles rather than stop at `public_candidate_cap`.
-
-Use evidence fields already present in `CandidateEvidence`:
+Calculate stable values from 0 to 1:
 
 ```text
-source URL
-source domain
-source title
-source rank
-matched company term
+bio_coverage     = matched term weight in bio / total term weight
+post_coverage    = average term coverage across five posts
+post_consistency = posts with at least one matched term / 5
+
+lexical_overlap =
+  45% * bio_coverage
++ 40% * post_coverage
++ 15% * post_consistency
 ```
 
-### 8.3 Graph expansion: the first implementation
+A term counts at most once per bio/post, so repetition does not inflate relevance.
 
-Do not calculate any new seed score.
+### Semantic similarity
 
-An account is eligible to expand only when its latest **existing final score**
-passes the configured company threshold:
+Use the existing local MiniLM embedding model:
 
 ```text
-latest_score_breakdown.total >= graph_expansion_min_total
+embedding(company_summary)
+  compared with
+embedding(candidate bio + five recent posts)
 ```
 
-Alternative policy if preferred later:
+This does not use an LLM or add API cost.
+
+### Hybrid relevance
 
 ```text
-expand only accounts in the current run's final top N
+hybrid_topic_relevance =
+  60% * lexical_overlap
++ 40% * normalized semantic similarity
 ```
 
-The initial implementation should use the score threshold because it allows
-more than the displayed top N to contribute graph discovery without creating a
-new scoring system.
+The hybrid value is independently calculated, stable between 0 and 1, and can be used directly by the minimum-relevance eligibility rule.
 
-#### Mention expansion
+## Final Score
 
-For each eligible parent account:
-
-1. Use its existing recent-post sample.
-2. Keep only posts matching at least one company term using existing
-   `text_matches_query` logic.
-3. Extract `@handle` mentions from post text or the X post DOM.
-4. Ignore the parent itself and invalid handles.
-5. Enqueue every mentioned handle with graph evidence.
-
-```json
-{
-  "type": "x_graph_mention",
-  "discovery_method": "graph_mention",
-  "parent_handle": "qualified_parent",
-  "parent_final_score": 78,
-  "source_post_url": "https://x.com/qualified_parent/status/123",
-  "text": "Relevant post that mentions @new_candidate"
-}
-```
-
-#### Quote-post expansion
-
-For each eligible parent account, inspect its relevant posts for quote-post
-relationships. Save the relationship that can be observed reliably in the X
-DOM:
-
-- Parent quotes another author: discover the quoted author.
-- A parent post is quoted by another author: this requires visiting the post's
-  quote-post view and should be a later incremental addition.
-
-The first version only needs outbound quote targets. It is cheaper, avoids
-large result sets, and fits naturally into timeline scraping.
-
-### 8.4 Why follower/following lists are deferred
-
-Playwright can navigate public X follower/following surfaces when access is
-available, but exhaustive crawling is a poor first feature:
-
-- Lists can be extremely large.
-- Relevance is weak: people follow friends, celebrities, and unrelated topics.
-- Many scrolls increase latency and the chance of X session restrictions.
-- The visual/DOM structure is likely more fragile than timeline extraction.
-
-Only add a small, sampled following/follower expansion after the run metrics
-show that mention and quote discovery do not produce enough qualified handles.
-
-## 9. Processing and Ranking Flow
-
-The worker applies existing logic to every claimed candidate:
-
-```text
-claim queued candidate
-  -> fetch X profile
-  -> fetch available recent non-pinned posts
-  -> existing account/person validation
-  -> existing followers and current-year activity checks
-  -> existing soft priority where required
-  -> existing BM25 + local semantic relevance
-  -> existing follower, activity, engagement, authority and person-confidence points
-  -> persist final score or rejection reason
-```
-
-No source receives a bonus merely for being graph-derived. Graph parentage is
-stored as evidence only.
-
-### 9.1 Existing final ranking components
-
-The current final score is composed of:
+Every eligible candidate receives an independent final score using:
 
 ```text
 topic relevance
-authority
+frequently appeared
 followers
 recent activity
 engagement
-person confidence
 ```
 
-Topic relevance is already based on BM25 plus local semantic similarity over
-the profile bio and recent post sample. Current safeguards already prevent one
-matching post from being treated as proof of expertise. Those safeguards are
-especially important for graph-discovered candidates and should be retained.
+Frequently appeared replaces the current authority label. It is calculated in memory from how often a candidate appears during the current discovery run; it is not stored as evidence.
 
-### 9.2 Existing soft rank
+person_confidence is removed.
 
-`_soft_rank` is already in the codebase. It can prioritize which candidate to
-process next when the queue is large, but it must never cause lower-priority
-candidates to be deleted or ignored.
+After scoring, upsert the profile and latest final score into the single MongoDB collection.
 
-Suggested processing order:
+## Existing Code to Reuse and Required Changes
 
-1. New graph candidates from highly ranked parents.
-2. New keyword candidates with the strongest visible post evidence.
-3. Remaining queued candidates, oldest first.
-4. Retryable technical failures.
+| Area | Reuse | Change |
+| --- | --- | --- |
+| X Latest discovery | x_post_search.py extraction | Send normalized profile URLs to SQS. |
+| Public discovery | DDGS, article parsing, batched article filter | Send extracted X URLs to SQS; remove global candidate truncation. |
+| Profile/posts | PlaywrightFetcher, XRecentPostFetcher | One worker; process SQS URLs sequentially. |
+| Name classification | Local/optional OpenAI classifier | Classify valid profiles once per SQS batch. |
+| Eligibility | Current profile, requester, company-label, follower, activity checks | Add 10,000 follower and independent relevance thresholds. |
+| Lexical relevance | Existing exact term_matches_text | Add weighted keyword overlap; remove BM25. |
+| Semantic relevance | LocalEmbeddingMatcher | Use company summary as its query. |
+| Final score | Follower/activity/engagement logic | Use frequently appeared; remove person confidence. |
+| Persistence | Mongo configuration and JSON export | Upsert one company collection; remove Mongo queue/job/event collections. |
+| Queue | None | Add LocalStack SQS FIFO producer, consumer, DLQ, and deduplication ID. |
+| Snowball | None | Add mention, quote-target, and Following URL extraction behind --enable-snowball. |
 
-This is scheduling, not final judgement.
+## Settings
 
-## 10. Changes by File
-
-| File | Planned change |
-| --- | --- |
-| `config.py` | Add configurable keyword count, per-query collection settings, queue worker settings, and graph expansion final-score threshold. Avoid fixed global candidate caps. |
-| `models.py` | Add explicit discovery-method and graph-parent fields to candidate evidence, or keep them as flexible evidence payload fields. |
-| `storage.py` | Add Mongo repository operations: create run, upsert/enqueue candidate, atomically claim candidate, persist outcome, record event, recover stale claims. Keep existing JSON save. |
-| `pipeline.py` | Split into discovery/enqueue and worker/ranking phases. Remove caps as permanent truncation. Persist intermediate outcomes. Trigger graph expansion after a candidate receives its existing final score. |
-| `x_post_search.py` | Keep keyword extraction. Make term count and author/page collection configurable. |
-| `x_profile_posts.py` | Add reliable extraction hooks for mentioned handles and outbound quote targets from relevant recent posts. |
-| `x_connections.py` (new) | Isolate graph parsing/normalization and graph-evidence construction from browser mechanics. |
-| `__main__.py` | Add commands such as `run-discovery`, `process-queue`, and `run-company`; preserve current one-command flow for compatibility. |
-| `tests/` | Add pure unit tests for queue semantics, evidence merging, connection extraction, and re-evaluation across runs. |
-
-## 11. Recommended Commands
-
-The final command shape can be discussed, but separating discovery from queue
-processing makes failures and retries far easier to manage.
-
-```bash
-# Create a run, execute keyword/public discovery, and enqueue every handle.
-python -m x_influencer_discovery run-discovery --company robotic-marketer
-
-# Process queued records in a safe Playwright-sized batch.
-python -m x_influencer_discovery process-queue --company robotic-marketer --max-candidates 200
-
-# Convenience command: run discovery, then process a configured batch.
-python -m x_influencer_discovery run-company --company robotic-marketer --max-candidates 200
-
-# Export the latest company ranking to JSON.
-python -m x_influencer_discovery export --company robotic-marketer --limit 50
-```
-
-`--max-candidates` is an operational run budget. It must not delete or discard
-unprocessed candidates; they remain queued.
-
-## 12. Metrics and Run Report
-
-Every run should produce a summary separate from the top-influencer output.
+Remove permanent candidate-pool caps:
 
 ```text
-Run identity
-  run ID, company, start/end time, term/configuration snapshot
-
-Discovery
-  queries completed
-  raw discovered handles
-  unique handles in this run
-  duplicate sightings in this run
-  candidate counts by keyword and discovery method
-
-Queue
-  queue size at start
-  claimed/processed
-  queue remaining
-  stale claims recovered
-  technical failures/retries
-
-Eligibility and ranking
-  profiles fetched successfully
-  rejected by each existing rejection reason
-  ranked candidates
-  count above graph-expansion threshold
-
-Graph quality
-  graph candidates discovered from mentions
-  graph candidates discovered from quotes
-  graph candidates that pass the existing final threshold
-  conversion rate by parent handle and discovery method
+public_candidate_cap
+total_candidate_cap
+detailed_ranking_pool
 ```
 
-The most useful metric is not total discovered handles. It is:
+Keep only browser safety budgets such as scroll limits. Reaching one means discovery was incomplete for that run; it must not remove URLs already sent to SQS.
+
+Add settings:
 
 ```text
-qualified candidates / candidates processed
+COMPANY_SUMMARY=
+SQS_ENDPOINT_URL=http://localhost:4566
+SQS_QUEUE_NAME=marketing-eye-profile-urls.fifo
+SQS_VISIBILITY_TIMEOUT_SECONDS=900
+SQS_RECEIVE_BATCH_SIZE=10
+MINIMUM_FOLLOWERS=10000
+MINIMUM_RELEVANCE_SCORE=0.20
+ENABLE_SNOWBALL=false
+GOOD_HYBRID_RELEVANCE_THRESHOLD=0.45
+PLAYWRIGHT_CONCURRENCY=1
 ```
 
-reported separately for keyword, public-list, graph-mention, and graph-quote
-sources. This tells us whether a discovery method adds quality rather than only
-noise.
+## Implementation Order
 
-## 13. Testing Plan
+1. Add --company-summary and retain --related-terms.
+2. Replace BM25 with deterministic lexical overlap.
+3. Use company summary for local semantic similarity.
+4. Remove person confidence and replace authority with frequently appeared.
+5. Add one MongoDB candidate collection and its indexes.
+6. Add LocalStack SQS FIFO setup, producer, consumer, retries, and dead-letter queue.
+7. Process SQS batches with one sequential Playwright worker and batched classification.
+8. Add --enable-snowball for mentions, quote targets, and Following URLs.
 
-Browser automation should be kept behind small, testable extractors. Most tests
-must run without network access or a real X account.
+## Constraints
+
+- FIFO SQS deduplication is temporary. MongoDB's unique profile URL index remains necessary.
+- One Playwright worker is safest for the X session but slower.
+- No discovery evidence or eligibility history is retained after processing.
+- Following-list crawl progress is not exactly resumable without additional stored state.
+- Rediscovered eligible URLs are evaluated again only after the 24-hour
+  freshness interval; ineligible URLs are not stored and are evaluated whenever
+  rediscovered.
+
+
+## Run Reporting and Operational Checks
+
+Every run should log an operational summary even though the permanent candidate
+collection does not retain discovery evidence or rejection history.
+
+```text
+X keyword terms completed
+public-search URLs collected and retained
+URLs sent to SQS
+duplicate URLs skipped in the current producer run
+SQS messages received, deleted, retried, and sent to DLQ
+profiles fetched successfully
+profiles passing eligibility
+profiles written/updated in MongoDB
+snowball URLs generated when enabled
+queue depth at the end of the run
+```
+
+These are logs or run output only. They do not change the simple candidate
+document schema.
+
+## Testing Plan
+
+Most testing should avoid a live X session.
 
 ### Unit tests
 
-1. A handle seen through multiple terms in one run creates one candidate and
-   retains all evidence.
-2. The same handle for two company IDs creates two independent candidates.
-3. A candidate seen in a future run is eligible for fresh processing.
-4. Queue claim is atomic: a second worker cannot claim the same record.
-5. A stale `processing` claim becomes `queued` again.
-6. Mention extraction normalizes valid handles and excludes the parent.
-7. Quote extraction builds the expected graph evidence.
-8. Graph-discovered candidates pass through the same scoring function as
-   keyword-discovered candidates.
-9. A graph parent contributes no direct score bonus to its child.
+1. Normalizing several forms of one X URL produces one canonical URL.
+2. The same canonical URL produces the same FIFO deduplication hash within one
+   transient run and a different hash after `begin_run()`.
+3. Lexical overlap gives stable 0-to-1 values for bio and five-post inputs.
+4. Multi-word related terms receive the intended phrase weight.
+5. The company summary is passed only to semantic similarity.
+6. A candidate below 10,000 followers is not written to MongoDB.
+7. A company-labelled account is not written to MongoDB.
+8. A successful Mongo upsert updates, rather than duplicates, an existing URL.
+9. A recently updated eligible candidate is not submitted by a discovery
+   source; a stale candidate is submitted and refreshed.
+10. SQS messages are deleted only after successful processing.
+11. A failed message becomes eligible for retry and eventually reaches the DLQ.
 
-### Integration tests with fixtures
+### Fixture-based browser tests
 
-Use saved X-like HTML fixtures to test:
+Use saved X-like HTML fixtures for:
 
-- Keyword result extraction.
-- Timeline posts with mentions.
-- Timeline posts with quote cards.
-- Missing/changed DOM elements without pipeline failure.
+- search results that expose profile URLs;
+- profiles with follower counts and bios;
+- recent authored posts;
+- mention extraction;
+- quote-card target extraction;
+- Following-page handle extraction;
+- missing DOM fields or changed X markup.
 
-### Manual browser validation
+A parser failure must not crash the consumer loop.
 
-Before enabling graph discovery in production, validate selectors against a
-small sample of accounts in the authenticated Playwright session. Confirm that
-the extracted handle and source post URL correspond to the visible X UI.
+## Rollout Plan
 
-## 14. Rollout Phases
+### Phase 1: Independent ranking without SQS
 
-### Phase 1: Persist candidates and remove loss-inducing caps
+Implement company-summary semantic similarity, keyword lexical overlap, revised
+eligibility, and revised final score against the current synchronous pipeline.
+Verify that the new relevance scores look sensible on saved output.
 
-Deliverables:
+### Phase 2: One MongoDB collection and SQS consumer
 
-- Company configuration for one company.
-- Mongo collections/indexes and queue repository.
-- Keyword/public discovery enqueues every discovered handle.
-- Worker processes queue items with the current ranking implementation.
-- Run reporting and tests for company/run deduplication.
+Create the company candidate collection/indexes. Add LocalStack SQS FIFO,
+visibility timeout, DLQ, producer, consumer, and one-worker operation. Verify
+that a stopped consumer leaves URLs available for later retry.
 
-Success condition:
+### Phase 3: Move all discovery sources to SQS
 
-```text
-Every discovered handle is either queued, processed, rejected with a recorded
-reason, or marked as a recoverable technical failure. No candidate is silently
-dropped because a pool limit was reached.
-```
+Route X keyword and public-article URLs through the queue. Remove only global
+candidate truncation; retain browser safety limits and batching.
 
-### Phase 2: Mention graph discovery
+### Phase 4: Snowball
 
-Deliverables:
-
-- Existing-final-score threshold configuration.
-- Mention extraction from relevant recent posts of qualified candidates.
-- Graph evidence, queue insertion, events, and graph metrics.
-
-Success condition:
-
-```text
-Mention-derived handles can be traced to a parent account and source post, and
-are evaluated by exactly the same existing ranking pipeline.
-```
-
-### Phase 3: Outbound quote-post discovery
-
-Deliverables:
-
-- Quote target extraction from qualified candidates' relevant recent posts.
-- Same evidence/queue/ranking path as mentions.
-
-Success condition:
-
-```text
-Quote-derived candidates have measurable qualified-candidate conversion, or
-the metrics clearly show that this source should be disabled.
-```
-
-### Phase 4: Optimise based on evidence
-
-Review the run reports before adding larger graph surfaces. Possible next
-changes include:
-
-- Tune keyword groups and the existing X search query filter.
-- Adjust the existing final-score expansion threshold.
-- Add sampled following/follower discovery for only the best graph parents.
-- Cache fresh profiles as an optimisation while still allowing re-evaluation in
-  later runs.
-
-## 15. Risks and Controls
-
-| Risk | Control |
-| --- | --- |
-| X UI/DOM changes | Keep selectors and parsing isolated; record failures; continue queue processing. |
-| Login/session restrictions | Use existing session support, conservative concurrency, randomized pacing, retries, and operational queue recovery. |
-| Very large candidate volume | Persist all candidates; process under a budget; never drop remaining work. |
-| Graph noise | Start only from candidates above the existing final score threshold; collect mentions/quotes only from relevant posts; rank children normally. |
-| One viral keyword post creates poor candidates | Retain existing sustained-relevance safeguards in the final BM25/semantic scoring. |
-| Duplicate candidates | In-run set plus unique database index and atomic upserts. |
-| Candidate appropriate for another company but not this one | Company-specific candidate identity and company-specific scores/evidence. |
-| Browser failure mislabelled as low quality | Use `failed` separately from `rejected`; preserve retry path. |
-
-## 16. Decisions to Confirm Before Implementation
-
-1. **Graph-expansion rule:** start with `latest final score >= 70`, or expand
-   only the current final top N?
-2. **Processing budget:** how many profiles should one run process before
-   leaving the remainder queued? A safe initial value is 100–200.
-3. **MongoDB:** confirm that MongoDB will be the persistent queue database for
-   the first version, rather than local JSON/SQLite.
-4. **Keyword search:** retain the current `min_faves:200` default, or make it
-   lower for higher recall and accept a larger queue?
-
-## 17. Final Design Rule
-
-```text
-The source that discovers a handle may change.
-The company-specific ranking pipeline that judges the handle must not.
-```
-
-This design increases discovery recall while keeping the system understandable,
-auditable, and aligned with the scores that already exist.
+Add the feature flag, mention extraction, quote-target extraction, and Following
+page extraction. Keep it off by default until the base queue and relevance
+pipeline are stable.

@@ -3,7 +3,17 @@ import sys
 from types import SimpleNamespace
 
 from x_influencer_discovery.browser import FetchResult
-from x_influencer_discovery.discovery import discover_candidates, discover_public_candidates, is_safe_public_url, search_duckduckgo
+from x_influencer_discovery.discovery import (
+    Candidate,
+    PublicDiscoveryCandidates,
+    discover_candidates,
+    discover_public_candidates,
+    enqueue_public_candidates,
+    is_safe_public_url,
+    search_duckduckgo,
+)
+from x_influencer_discovery.pipeline import produce_public_discovery
+from x_influencer_discovery.models import CandidateEvidence
 
 
 class FakeDDGS:
@@ -43,6 +53,23 @@ def test_search_uses_ddgs_default_backend_selection(monkeypatch):
         "timelimit": "y",
         "max_results": 7,
     }
+
+
+def test_public_search_records_failed_queries_without_discarding_other_results(monkeypatch):
+    class PartiallyFailingDDGS:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
+        def text(self, query, **_kwargs):
+            if query == "broken":
+                raise RuntimeError("provider unavailable")
+            return [{"title": "Marketing", "href": "https://example.com/list", "body": ""}]
+
+    monkeypatch.setitem(sys.modules, "ddgs", SimpleNamespace(DDGS=PartiallyFailingDDGS))
+    results = search_duckduckgo(["working", "broken"])
+
+    assert [result["url"] for result in results] == ["https://example.com/list"]
+    assert results.failed_queries == ("broken",)
 
 
 class FakeFetcher:
@@ -87,6 +114,33 @@ def test_public_url_guard_rejects_private_and_unsafe_urls(monkeypatch):
     assert is_safe_public_url("http://localhost/admin") is False
     assert is_safe_public_url("http://example.com:8080/admin") is False
     assert is_safe_public_url("file:///etc/passwd") is False
+
+
+def test_public_discovery_does_not_treat_a_lookalike_domain_as_a_direct_x_profile(monkeypatch):
+    monkeypatch.setattr(
+        "x_influencer_discovery.discovery.search_duckduckgo",
+        lambda queries, max_results=10: [{
+            "query": queries[0],
+            "title": "Lookalike domain",
+            "url": "https://notx.com/janedoe",
+            "snippet": "",
+        }],
+    )
+    monkeypatch.setattr("x_influencer_discovery.discovery.is_safe_public_url", lambda url: True)
+
+    class Fetcher:
+        def __init__(self):
+            self.urls = []
+
+        async def fetch_many(self, urls, concurrency=4):
+            self.urls = list(urls)
+            return [FetchResult(url=url, html="<p>Not an X profile</p>", status="ok") for url in urls]
+
+    fetcher = Fetcher()
+    candidates = asyncio.run(discover_public_candidates(["Marketing"], fetcher))
+
+    assert fetcher.urls == ["https://notx.com/janedoe"]
+    assert candidates == {}
 
 
 def test_public_discovery_collects_all_article_links_before_fetching(monkeypatch):
@@ -196,4 +250,111 @@ def test_public_discovery_allows_article_with_no_handles(monkeypatch, caplog):
         candidates = asyncio.run(discover_public_candidates(["Marketing"], EmptyFetcher()))
 
     assert candidates == {}
-    assert "extracted 0/40 handles | https://example.com/no-handles" in caplog.text
+    assert "public discovery: querying keyword='Marketing'" in caplog.text
+    assert "public discovery: found 0 unique handles keyword='Marketing'" in caplog.text
+
+
+def test_public_discovery_deduplicates_canonical_article_urls_and_enqueues_profiles(monkeypatch):
+    captured_articles = []
+
+    monkeypatch.setattr(
+        "x_influencer_discovery.discovery.search_duckduckgo",
+        lambda queries, max_results=10: [
+            {"query": queries[0], "title": "Marketing list", "url": "https://example.com/list/?utm_source=x", "snippet": ""},
+            {"query": queries[0], "title": "Marketing list", "url": "https://example.com/list#section", "snippet": ""},
+        ],
+    )
+    monkeypatch.setattr("x_influencer_discovery.discovery.is_safe_public_url", lambda url: True)
+
+    class Filter:
+        def enabled(self):
+            return True
+
+        def filter_articles(self, _field, _keywords, articles):
+            captured_articles.extend(articles)
+            return articles
+
+    class Fetcher:
+        async def fetch_many(self, urls, concurrency=4):
+            assert urls == ["https://example.com/list"]
+            assert concurrency == 1
+            return [FetchResult(url=urls[0], html='<a href="https://x.com/janedoe">Jane</a>', status="ok")]
+
+    class Queue:
+        def __init__(self):
+            self.urls = []
+
+        def send(self, url):
+            self.urls.append(url)
+            return True
+
+    candidates = asyncio.run(discover_public_candidates(["Marketing"], Fetcher(), article_filter=Filter()))
+    queue = Queue()
+
+    assert len(captured_articles) == 1
+    assert captured_articles[0]["url"] == "https://example.com/list"
+    assert enqueue_public_candidates(queue, candidates) == 1
+    assert queue.urls == ["https://x.com/janedoe"]
+
+
+def test_public_producer_marks_partial_search_failures_as_degraded(monkeypatch):
+    class Queue:
+        def __init__(self):
+            self.urls = []
+
+        def send(self, url):
+            self.urls.append(url)
+            return True
+
+    async def partial_candidates(*_args, **_kwargs):
+        candidates = PublicDiscoveryCandidates(failed_queries=("broken marketing query",))
+        candidates["janedoe"] = Candidate("janedoe")
+        return candidates
+
+    monkeypatch.setattr("x_influencer_discovery.pipeline.discover_public_candidates", partial_candidates)
+    queue = Queue()
+    sent, degraded = asyncio.run(produce_public_discovery(
+        queue, object(), ["marketing"], candidates_per_article=40, article_filter=None,
+    ))
+
+    assert (sent, degraded) == (1, True)
+    assert queue.urls == ["https://x.com/janedoe"]
+
+
+def test_public_producer_counts_each_independent_article_sighting_without_extra_fifo_work():
+    candidate = Candidate("janedoe")
+    candidate.add_evidence(CandidateEvidence(type="ranked_public_list", source_url="https://example.com/one"))
+    candidate.add_evidence(CandidateEvidence(type="ranked_public_list", source_url="https://example.com/two"))
+
+    class Queue:
+        def __init__(self):
+            self.sends = []
+            self.appearances = 0
+
+        def send(self, url):
+            self.sends.append(url)
+            self.appearances += 1
+            return len(self.sends) == 1
+
+    queue = Queue()
+
+    assert enqueue_public_candidates(queue, {"janedoe": candidate}) == 1
+    assert queue.sends == ["https://x.com/janedoe", "https://x.com/janedoe"]
+    assert queue.appearances == 2
+
+
+def test_public_producer_marks_article_fetch_failures_as_degraded(monkeypatch):
+    class Queue:
+        def send(self, _url):
+            return True
+
+    async def partial_candidates(*_args, **_kwargs):
+        candidates = PublicDiscoveryCandidates(failed_article_urls=("https://example.com/unavailable",))
+        candidates["janedoe"] = Candidate("janedoe")
+        return candidates
+
+    monkeypatch.setattr("x_influencer_discovery.pipeline.discover_public_candidates", partial_candidates)
+
+    assert asyncio.run(produce_public_discovery(
+        Queue(), object(), ["marketing"], candidates_per_article=40, article_filter=None,
+    )) == (1, True)

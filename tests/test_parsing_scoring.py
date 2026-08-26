@@ -3,9 +3,7 @@ from x_influencer_discovery.scoring import classify_account, score_candidate
 from x_influencer_discovery.evaluation import compare_outputs
 from x_influencer_discovery.discovery import query_patterns
 from x_influencer_discovery.querying import query_terms
-from x_influencer_discovery.models import CountValue, XProfile
-from x_influencer_discovery.discovery import Candidate
-from x_influencer_discovery.pipeline import _has_usable_recent_posts, _looks_like_follow_back_account, _score_profiles
+from x_influencer_discovery.models import CountValue, RenderedProfileSurface, XProfile
 from x_influencer_discovery.storage import maybe_save_mongo
 from unittest.mock import patch
 import sys
@@ -42,8 +40,49 @@ def test_extract_x_profile_from_static_html():
     assert "2026-08-01T12:00:00.000Z" in profile.recent_activity.evidence
 
 
+def test_extract_x_profile_parses_authenticated_rendered_follower_link():
+    html = """
+    <html><head>
+      <title>Amanda (@THECOOLISSUE) / X</title>
+      <meta property="og:description" content="Magazine and culture coverage.">
+    </head><body>
+      <a href="/THECOOLISSUE/verified_followers"><span>69.3K</span><span>Followers</span></a>
+      <a href="/THECOOLISSUE/following"><span>1,101</span><span>Following</span></a>
+    </body></html>
+    """
+
+    profile = extract_x_profile_from_html("THECOOLISSUE", html)
+
+    assert profile.followers.estimated == 69_300
+    assert profile.following.estimated == 1_101
+
+
+def test_rendered_profile_surface_supersedes_generic_x_meta_and_keeps_canonical_url():
+    html = """
+    <title>Jane Doe (@janedoe) / X</title>
+    <meta content="X (formerly Twitter)" property="og:site_name">
+    <meta content="https://abs.twimg.com/rweb/ssr/default/v2/og/image.png" property="og:image">
+    <div class="font-bold">12K</div><div>Followers</div>
+    """
+
+    profile = extract_x_profile_from_html(
+        "janedoe",
+        html,
+        rendered_surface=RenderedProfileSurface(
+            bio="Marketing automation strategist.",
+            profile_img_url="https://pbs.twimg.com/profile_images/jane.jpg",
+            canonical_url="https://x.com/janedoe",
+        ),
+    )
+
+    assert profile.bio == "Marketing automation strategist."
+    assert profile.profile_img_url == "https://pbs.twimg.com/profile_images/jane.jpg"
+    assert profile.profile_url == "https://x.com/janedoe"
+
+
 def test_normalize_handle_filters_noise():
     assert normalize_handle("https://x.com/AndrewYNg") == "AndrewYNg"
+    assert normalize_handle("https://notx.com/AndrewYNg") is None
     assert normalize_handle("@karpathy") == "karpathy"
     assert normalize_handle("intent") is None
 
@@ -55,7 +94,7 @@ def test_handle_extraction_accepts_x_urls_not_bare_at_words():
     assert extract_handles_from_html('See <a href="https://x.com/AndrewYNg">@andrewyng</a>') == {"AndrewYNg"}
 
 
-def test_score_candidate_uses_public_source_consensus_not_manual_hints():
+def test_score_candidate_uses_run_appearance_frequency_without_changing_relevance():
     profile = extract_x_profile_from_html("janedoe", '''
     <title>Jane Doe (@janedoe) / X</title>
     <meta property="og:description" content="AI and machine learning educator. Deep learning.">
@@ -63,12 +102,13 @@ def test_score_candidate_uses_public_source_consensus_not_manual_hints():
     ''')
     scored_low_sources = score_candidate(profile, query="AI", source_count=1)
     scored_many_sources = score_candidate(profile, query="AI", source_count=5)
-    assert scored_many_sources.score_breakdown.authority > scored_low_sources.score_breakdown.authority
+    assert scored_many_sources.score_breakdown.frequently_appeared > scored_low_sources.score_breakdown.frequently_appeared
+    assert scored_many_sources.score_breakdown.topic_relevance == scored_low_sources.score_breakdown.topic_relevance
     assert scored_many_sources.score_breakdown.total > scored_low_sources.score_breakdown.total
     assert "AI" in scored_many_sources.niche
 
 
-def test_high_follower_profile_from_topical_source_is_not_rejected_for_sparse_bio():
+def test_high_followers_and_discovery_appearance_do_not_create_topic_relevance():
     profile = XProfile(
         name="Podcast Host",
         handle="podcasthost",
@@ -77,22 +117,8 @@ def test_high_follower_profile_from_topical_source_is_not_rejected_for_sparse_bi
         followers=CountValue("5M", 5_000_000),
     )
     scored = score_candidate(profile, query="Artificial Intelligence", source_count=1)
-    assert scored.score_breakdown.topic_relevance == 8
+    assert scored.score_breakdown.topic_relevance == 0
     assert scored.score_breakdown.followers >= 19
-
-
-def test_quality_guards_reject_empty_engagement_and_follow_back_patterns():
-    assert _has_usable_recent_posts([{"likes": 0, "reposts": 0, "replies": 0}]) is False
-    assert _has_usable_recent_posts([{"likes": 1, "reposts": 0, "replies": 0}]) is True
-    profile = XProfile(
-        name="Tech Marketing",
-        handle="techmarketing",
-        profile_url="https://x.com/techmarketing",
-        bio="Marketing",
-        followers=CountValue("440K", 440_000),
-        following=CountValue("359K", 359_000),
-    )
-    assert _looks_like_follow_back_account(profile) is True
 
 
 def test_classify_account_uses_two_llm_labels_without_keyword_blocking():
@@ -119,25 +145,6 @@ def test_compare_outputs_detects_matching_top_results():
     report = compare_outputs(actual, expected, top_n=2)
     assert report["correct"] is True
     assert report["handle_overlap_ratio"] == 1.0
-
-
-def test_model_seed_does_not_bypass_observed_relevance():
-    profile = XProfile(
-        name="Unrelated Person",
-        handle="unrelated",
-        profile_url="https://x.com/unrelated",
-        bio="Booking and features",
-        followers=CountValue("10K", 10_000),
-    )
-    common = {
-        "profiles": [profile],
-        "query": "F&B",
-        "candidates": {"unrelated": Candidate("unrelated", {"x-search"})},
-        "x_search_rank": {"unrelated": 1},
-        "classification_labels": {"unrelated": "person_name"},
-    }
-    scored, _ = _score_profiles(**common)
-    assert scored == []
 
 
 def test_mongo_insert_does_not_mutate_output():

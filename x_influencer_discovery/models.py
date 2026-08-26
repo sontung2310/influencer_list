@@ -64,6 +64,21 @@ class CountValue:
     estimated: int | None = None
 
 
+@dataclass(frozen=True)
+class RenderedProfileSurface:
+    """Public metadata read from X's authenticated, rendered profile DOM.
+
+    X's Open Graph tags are generic or absent for many authenticated profile
+    pages. Keeping this transient browser result separate from ``XProfile``
+    lets the pure HTML extractor retain its public/fallback behaviour while
+    preferring the rendered profile fields when they are available.
+    """
+
+    bio: str | None = None
+    profile_img_url: str | None = None
+    canonical_url: str | None = None
+
+
 @dataclass
 class RecentActivity:
     status: str
@@ -74,11 +89,10 @@ class RecentActivity:
 @dataclass
 class ScoreBreakdown:
     topic_relevance: int
-    authority: int
+    frequently_appeared: int
     followers: int
     recent_activity: int
     engagement: int
-    person_confidence: int
     total: int
 
 

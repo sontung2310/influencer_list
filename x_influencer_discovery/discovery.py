@@ -6,18 +6,28 @@ import logging
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 from .browser import PlaywrightFetcher, is_safe_public_url
 from .extractors import extract_handles_from_html, normalize_handle
 from .models import CandidateEvidence
 from .querying import text_matches_query
+from .queueing import normalize_profile_url
 
 logger = logging.getLogger(__name__)
+_X_PROFILE_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
 
 if TYPE_CHECKING:
     from .llm import ArticleLinkFilter
+
+
+class SearchResults(list[dict[str, str]]):
+    """Search results plus best-effort per-query failure metadata."""
+
+    def __init__(self, values: list[dict[str, str]], failed_queries: list[str] | tuple[str, ...] = ()):
+        super().__init__(values)
+        self.failed_queries = tuple(failed_queries)
 
 
 @dataclass
@@ -44,6 +54,21 @@ class Candidate:
             self.evidence.append(item)
         if item.source_url:
             self.discovery_sources.add(item.source_url)
+
+
+class PublicDiscoveryCandidates(dict[str, Candidate]):
+    """Public candidates plus discovery failures for operational reporting."""
+
+    def __init__(
+        self,
+        *args: Any,
+        failed_queries: list[str] | tuple[str, ...] = (),
+        failed_article_urls: list[str] | tuple[str, ...] = (),
+        **kwargs: Any,
+    ):
+        super().__init__(*args, **kwargs)
+        self.failed_queries = tuple(failed_queries)
+        self.failed_article_urls = tuple(failed_article_urls)
 
 
 def public_query_patterns(topic_terms: list[str]) -> list[str]:
@@ -80,6 +105,21 @@ def query_patterns(query: str, num_queries: int = 3) -> list[str]:
     return patterns[: max(0, num_queries)]
 
 
+def canonical_article_url(value: str) -> str:
+    """Deduplicate public articles across fragments and tracking parameters."""
+    parsed = urlsplit(value)
+    query = urlencode(sorted(
+        (key, item) for key, item in parse_qsl(parsed.query, keep_blank_values=True)
+        if not key.casefold().startswith("utm_")
+    ))
+    path = parsed.path.rstrip("/") or "/"
+    return urlunsplit((parsed.scheme.casefold(), parsed.netloc.casefold(), path, query, ""))
+
+
+def _is_x_or_twitter_url(value: str) -> bool:
+    return (urlparse(value).hostname or "").casefold() in _X_PROFILE_HOSTS
+
+
 def search_duckduckgo(
     queries: list[str],
     *,
@@ -97,6 +137,7 @@ def search_duckduckgo(
 
     client = DDGS(timeout=timeout)
     results: list[dict[str, str]] = []
+    failed_queries: list[str] = []
     for search_query in queries:
         try:
             raw_results: list[dict[str, Any]] = client.text(
@@ -108,6 +149,7 @@ def search_duckduckgo(
             )
         except Exception as exc:
             logger.warning("DuckDuckGo search failed for %r: %s", search_query, exc)
+            failed_queries.append(search_query)
             continue
         for result in raw_results or []:
             url = str(result.get("href") or "").strip()
@@ -119,7 +161,7 @@ def search_duckduckgo(
                 "url": url,
                 "snippet": str(result.get("body") or "").strip(),
             })
-    return results
+    return SearchResults(results, failed_queries)
 
 
 async def discover_candidates(query: str, n: int, fetcher: PlaywrightFetcher, num_queries: int = 3) -> dict[str, Candidate]:
@@ -162,15 +204,18 @@ async def discover_public_candidates(
     fetcher: PlaywrightFetcher,
     *,
     candidates_per_article: int = 40,
-    total_candidate_cap: int = 240,
     article_filter: ArticleLinkFilter | None = None,
 ) -> dict[str, Candidate]:
-    """Extract each unique qualified article before capping the merged pool."""
+    """Extract each unique qualified article without a global candidate cap."""
     candidates: dict[str, Candidate] = {}
+    failed_queries: list[str] = []
     lanes: list[dict[str, Any]] = []
+    unique_topic_terms = list(dict.fromkeys(topic_term for topic_term, _ in public_search_lanes(topic_terms)))
+    for topic_term in unique_topic_terms:
+        logger.info("public discovery: querying keyword=%r", topic_term)
     for topic_term, search_query in public_search_lanes(topic_terms):
-        logger.info("public-search lane: searching %r", search_query)
         results = await asyncio.to_thread(search_duckduckgo, [search_query], max_results=10)
+        failed_queries.extend(getattr(results, "failed_queries", ()))
         safe_results: list[dict[str, str]] = []
         for result in results:
             if not await asyncio.to_thread(is_safe_public_url, result["url"]):
@@ -182,20 +227,25 @@ async def discover_public_candidates(
             "safe_results": safe_results,
         })
 
-    articles: list[dict[str, str]] = []
-    for lane_index, lane in enumerate(lanes):
-        for result_index, result in enumerate(lane["safe_results"]):
-            article_id = f"article_{lane_index}_{result_index}"
-            article = {
-                "id": article_id,
-                "url": result["url"],
+    # Canonicalize before filtration so the model sees each public article once.
+    # The internal ID then remains stable even when several search lanes found it.
+    articles_by_url: dict[str, dict[str, str]] = {}
+    for lane in lanes:
+        canonical_results: list[dict[str, str]] = []
+        for result in lane["safe_results"]:
+            canonical_url = canonical_article_url(result["url"])
+            article = articles_by_url.setdefault(canonical_url, {
+                "id": f"article_{len(articles_by_url)}",
+                "url": canonical_url,
                 "title": result["title"],
                 "search_term": lane["topic_term"],
-            }
-            articles.append(article)
+            })
+            canonical_results.append({**result, "url": canonical_url, "_article_id": article["id"]})
+        lane["safe_results"] = canonical_results
+    articles = list(articles_by_url.values())
     if article_filter and article_filter.enabled():
         _log_article_links("before LLM filtering", articles)
-        logger.info(
+        logger.debug(
             "public-search article filter: classifying %d search-result links (%d unique URLs)",
             len(articles),
             len({article["url"] for article in articles}),
@@ -207,14 +257,14 @@ async def discover_public_candidates(
             articles,
         )
         qualified_ids = {article["id"] for article in qualified}
-        for lane_index, lane in enumerate(lanes):
+        for lane in lanes:
             lane["safe_results"] = [
                 result
-                for result_index, result in enumerate(lane["safe_results"])
-                if f"article_{lane_index}_{result_index}" in qualified_ids
+                for result in lane["safe_results"]
+                if result["_article_id"] in qualified_ids
             ]
         _log_article_links("after LLM filtering", qualified)
-        logger.info(
+        logger.debug(
             "public-search article filter: retained %d/%d search-result links (%d unique URLs)",
             len(qualified),
             len(articles),
@@ -226,10 +276,22 @@ async def discover_public_candidates(
     for lane in lanes:
         for result in lane["safe_results"]:
             url = result["url"]
-            if "x.com/" in url or "twitter.com/" in url:
+            if _is_x_or_twitter_url(url):
                 direct_x_urls.add(url)
+                handle = normalize_handle(url)
+                if handle:
+                    _add_evidence_candidate(candidates, handle, CandidateEvidence(
+                        type="public_search_result",
+                        query=lane["topic_term"],
+                        source_url=url,
+                        source_domain=urlparse(url).netloc,
+                        source_title=result["title"],
+                        context=result["snippet"][:500],
+                    ))
                 continue
-            source = article_sources.setdefault(url, {"result": result, "queries": []})
+            canonical_url = canonical_article_url(url)
+            canonical_result = {**result, "url": canonical_url}
+            source = article_sources.setdefault(canonical_url, {"result": canonical_result, "queries": []})
             if lane["topic_term"] not in source["queries"]:
                 source["queries"].append(lane["topic_term"])
 
@@ -239,7 +301,7 @@ async def discover_public_candidates(
         for lane in lanes
         for item in lane["safe_results"]
     }
-    logger.info(
+    logger.debug(
         "public-search retrieval: fetching %d unique non-X article links from %d terms "
         "(%d retained unique URLs; %d direct X/Twitter URLs skipped)",
         len(article_urls),
@@ -247,8 +309,19 @@ async def discover_public_candidates(
         len(retained_unique_urls),
         len(direct_x_urls),
     )
-    pages = await fetcher.fetch_many(article_urls, concurrency=4)
+    pages = await fetcher.fetch_many(article_urls, concurrency=1)
     pages_by_url = {page.url: page for page in pages}
+    failed_article_urls = [
+        url
+        for url in article_urls
+        if (page := pages_by_url.get(url)) is None or page.status != "ok" or not page.html
+    ]
+    if failed_article_urls:
+        logger.warning(
+            "public-search article retrieval failed for %d/%d retained articles",
+            len(failed_article_urls),
+            len(article_urls),
+        )
 
     for url, source in article_sources.items():
         result = source["result"]
@@ -284,22 +357,49 @@ async def discover_public_candidates(
             _add_evidence_candidate(candidates, handle, evidence)
             article_handles.add(handle.lower())
 
-        logger.info(
+        logger.debug(
             "public-search article: extracted %d/%d handles | %s",
             len(article_handles),
             candidates_per_article,
             url,
         )
 
-    ranked_candidates = sorted(candidates.values(), key=_public_candidate_priority)
-    selected = ranked_candidates[:total_candidate_cap]
-    logger.info(
-        "public-search candidate pool: %d unique handles extracted; retained %d after global cap=%d",
-        len(ranked_candidates),
-        len(selected),
-        total_candidate_cap,
+    for topic_term in unique_topic_terms:
+        handles_for_term = {
+            candidate.handle.lower()
+            for candidate in candidates.values()
+            if any(evidence.query == topic_term for evidence in candidate.evidence)
+        }
+        logger.info("public discovery: found %d unique handles keyword=%r", len(handles_for_term), topic_term)
+    return PublicDiscoveryCandidates(
+        candidates,
+        failed_queries=failed_queries,
+        failed_article_urls=failed_article_urls,
     )
-    return {candidate.handle.lower(): candidate for candidate in selected}
+
+
+def enqueue_public_candidates(
+    queue: Any,
+    candidates: dict[str, Candidate],
+    *,
+    on_discovered: Callable[[str], None] | None = None,
+) -> int:
+    """Submit public profiles and retain each independent sighting for scoring."""
+    sent = 0
+    for candidate in candidates.values():
+        url = normalize_profile_url(f"https://x.com/{candidate.handle}")
+        if on_discovered is not None:
+            on_discovered(url)
+        # ``send`` intentionally collapses repeated URLs into one FIFO message
+        # while incrementing the producer's run-local appearance count.  Public
+        # discovery has already deduplicated repeated evidence from one article,
+        # so every remaining evidence item is an independent current-run
+        # sighting, consistent with the X-post producer.
+        sightings = max(1, len(candidate.evidence))
+        sent += int(queue.send(url))
+        for _ in range(sightings - 1):
+            queue.send(url)
+    return sent
 
 
 def _public_candidate_priority(candidate: Candidate) -> tuple[int, int, str]:
@@ -318,9 +418,9 @@ def _public_candidate_priority(candidate: Candidate) -> tuple[int, int, str]:
 
 
 def _log_article_links(stage: str, articles: list[dict[str, str]]) -> None:
-    logger.info("public-search article links %s:", stage)
+    logger.debug("public-search article links %s:", stage)
     for article in articles:
-        logger.info(
+        logger.debug(
             "  [%s] %s | %s",
             article["search_term"],
             article["title"] or "(untitled)",
@@ -374,7 +474,7 @@ def extract_ranked_list_evidence(
         handle = normalize_handle(href)
         if not handle or handle.lower() in seen:
             continue
-        if not re.search(r"(?:x|twitter)\.com/", href, re.I):
+        if not _is_x_or_twitter_url(href):
             continue
         seen.add(handle.lower())
         href_index = page_html.find(href)

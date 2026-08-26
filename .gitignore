@@ -1,8 +1,13 @@
-.env
-.venv/
+# Ignore all dotfiles and dot-directories
+.*
+!.gitignore
+!.env.example
+
 __pycache__/
-.pytest_cache/
 *.pyc
-.DS_Store
+dist/
+build/
+*.egg-info/
 data/influencers/*.json
+logs/
 models/

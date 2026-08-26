@@ -1,7 +1,11 @@
 from x_influencer_discovery.discovery import query_patterns
 from x_influencer_discovery.x_people_search import people_search_queries
-from x_influencer_discovery.config import Settings
-from x_influencer_discovery.pipeline import _public_output, _result_to_rich_dict, run
+from x_influencer_discovery.config import Settings, load_settings
+from x_influencer_discovery.pipeline import GracefulShutdownRequested, run
+import sys
+from contextlib import contextmanager
+
+import x_influencer_discovery.__main__ as cli
 from x_influencer_discovery.__main__ import _output_stem, _related_terms
 
 import pytest
@@ -41,50 +45,136 @@ def test_default_output_stem_is_safe_and_predictable():
     assert _output_stem("Digital Marketing & AI") == "digital_marketing_ai"
 
 
-def test_final_output_keeps_only_the_public_contract_fields():
-    output = _public_output("Marketing", [])
-    assert set(output) == {"query", "platform", "generated_at", "results"}
+def test_settings_reject_multiple_x_browser_workers(monkeypatch):
+    monkeypatch.setenv("PLAYWRIGHT_CONCURRENCY", "2")
+
+    with pytest.raises(ValueError, match="exactly 1"):
+        load_settings()
 
 
-def test_final_result_omits_internal_ranking_and_diagnostic_fields():
-    class Result:
-        handle = "janedoe"
-        discovery_sources = ["https://example.com/list"]
+def test_settings_enforces_the_one_delivery_fast_fail_policy(monkeypatch):
+    monkeypatch.setenv("SQS_MAX_RECEIVE_COUNT", "3")
 
-        def to_dict(self):
-            return {
-                "handle": self.handle,
-                "engagement_metrics": {},
-                "candidate_evidence": [],
-                "confidence": "high",
-                "source_status": "ok",
-                "profile_fetch_error": None,
-                "pass_1_score": 0.5,
-                "plan_score_breakdown": {},
-                "score_evidence": {},
-            }
-
-    result = _result_to_rich_dict(Result(), {}, {}, {})
-    removed = {
-        "engagement_metrics",
-        "candidate_evidence",
-        "confidence",
-        "source_status",
-        "profile_fetch_error",
-        "pass_1_score",
-        "plan_score_breakdown",
-        "score_evidence",
-    }
-
-    assert removed.isdisjoint(result)
-    assert result == {"handle": "janedoe", "discovery_source_count": 1}
+    with pytest.raises(ValueError, match="must be exactly 1"):
+        load_settings()
 
 
-def test_ranking_pool_sizes_are_fixed():
-    from x_influencer_discovery.pipeline import (
-        DISCOVERY_POOL_SIZE,
-        PROFILE_POOL_SIZE,
-        RECENT_POST_POOL_SIZE,
+def test_settings_reads_the_x_fetch_outcome_report_directory(monkeypatch, tmp_path):
+    report_dir = tmp_path / "run-logs"
+    monkeypatch.setenv("X_FETCH_LOG_DIR", str(report_dir))
+
+    assert load_settings().x_fetch_log_dir == report_dir
+
+
+def test_settings_defaults_and_allows_configuring_the_profile_refresh_interval(monkeypatch):
+    monkeypatch.delenv("PROFILE_REFRESH_AFTER_HOURS", raising=False)
+    assert load_settings().profile_refresh_after_hours == 24
+
+    monkeypatch.setenv("PROFILE_REFRESH_AFTER_HOURS", "48")
+    assert load_settings().profile_refresh_after_hours == 48
+
+
+def test_settings_bound_the_x_access_failure_streak_to_one_receive_batch(monkeypatch):
+    monkeypatch.setenv("SQS_RECEIVE_BATCH_SIZE", "3")
+    monkeypatch.setenv("X_ACCESS_FAILURE_STREAK_LIMIT", "4")
+
+    with pytest.raises(ValueError, match="must not exceed SQS_RECEIVE_BATCH_SIZE"):
+        load_settings()
+
+
+def test_cli_resume_drains_without_producing_duplicate_discovery(monkeypatch, tmp_path):
+    calls = {}
+
+    monkeypatch.setattr(cli, "load_settings", lambda _env_file: Settings(company_summary="Marketing consultancy"))
+
+    def fake_run(*_args, **kwargs):
+        calls.update(kwargs)
+        return {"results": []}
+
+    monkeypatch.setattr(cli, "run", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "x_influencer_discovery",
+            "run",
+            "--company-name", "Marketing Eye",
+            "--company-domain", "marketingeye.com.au",
+            "--company-summary", "Marketing consultancy",
+            "--field", "Marketing",
+            "--related-terms", "marketing strategy",
+            "--limit", "5",
+            "--resume",
+            "--output", str(tmp_path / "results.json"),
+        ],
     )
 
-    assert (DISCOVERY_POOL_SIZE, PROFILE_POOL_SIZE, RECENT_POST_POOL_SIZE) == (25, 80, 50)
+    cli.main()
+
+    assert calls["produce_discovery"] is False
+
+
+def test_cli_reports_a_safe_interruption_without_a_traceback(monkeypatch, tmp_path, caplog):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(cli, "load_settings", lambda _env_file: Settings(company_summary="Marketing consultancy"))
+
+    def interrupted_run(*_args, **_kwargs):
+        raise GracefulShutdownRequested("SIGTERM")
+
+    monkeypatch.setattr(cli, "run", interrupted_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "x_influencer_discovery",
+            "run",
+            "--company-name", "Marketing Eye",
+            "--company-domain", "marketingeye.com.au",
+            "--company-summary", "Marketing consultancy",
+            "--field", "Marketing",
+            "--related-terms", "marketing strategy",
+            "--limit", "5",
+            "--output", str(tmp_path / "results.json"),
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exit_status:
+        cli.main()
+
+    assert exit_status.value.code == 130
+    assert "stopped safely" in caplog.text
+    assert "--resume" in caplog.text
+
+
+def test_cli_export_writes_the_current_durable_leaderboard(monkeypatch, tmp_path):
+    @contextmanager
+    def fake_store(_mongodb_url, company_name):
+        assert company_name == "Marketing Eye"
+
+        class Store:
+            def leaderboard(self, *, limit):
+                assert limit == 5
+                return [{"profile_url": "https://x.com/janedoe", "handle": "janedoe", "profile": {"bio": "Marketing strategist"}}]
+
+        yield Store()
+
+    monkeypatch.setattr(cli, "load_settings", lambda _env_file: Settings(mongodb_url="mongodb://example.test"))
+    monkeypatch.setattr(cli, "open_company_candidate_store", fake_store)
+    output_path = tmp_path / "leaderboard.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "x_influencer_discovery",
+            "export",
+            "--company-name", "Marketing Eye",
+            "--limit", "5",
+            "--output", str(output_path),
+        ],
+    )
+
+    cli.main()
+
+    output = __import__("json").loads(output_path.read_text())
+    assert output["company"] == "Marketing Eye"
+    assert output["results"][0]["profile"]["bio"] == "Marketing strategist"

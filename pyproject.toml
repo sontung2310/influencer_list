@@ -8,6 +8,7 @@ dependencies = [
   "playwright>=1.45.0",
   "python-dotenv>=1.0.1",
   "pymongo>=4.8.0",
+  "boto3>=1.35.0,<2",
   "openai>=1.40.0",
   "sentence-transformers>=3.0.0",
   "torch>=2.3",
@@ -28,3 +29,6 @@ dev = ["pytest>=8.0.0"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+  "localstack: requires a running LocalStack SQS endpoint and RUN_LOCALSTACK_TESTS=1",
+]

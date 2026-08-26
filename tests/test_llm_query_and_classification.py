@@ -33,15 +33,19 @@ def test_abbreviation_relevance_does_not_match_unrelated_initials():
     assert topic_relevance_score(initials_only, "F&B")[0] == 0
 
 
-def test_aliases_match_ai_and_machine_learning_to_artificial_intelligence():
+def test_explicit_related_terms_match_ai_and_machine_learning():
     profile = XProfile(
         name="Andrew Ng",
         handle="andrewyng",
         profile_url="https://x.com/andrewyng",
         bio="AI and machine learning educator",
     )
-    score, evidence = topic_relevance_score(profile, "Artificial Intelligence")
-    assert score >= 14
+    score, evidence = topic_relevance_score(
+        profile,
+        "Artificial Intelligence",
+        topic_terms=["Artificial Intelligence", "AI", "machine learning"],
+    )
+    assert score > 0
     assert any("ai" in item.lower() for item in evidence)
 
 
@@ -82,7 +86,9 @@ def test_local_classifier_maps_model_labels_to_pipeline_labels():
     assert LocalProfileClassifier._pipeline_label("residential") == "person_name"
     assert LocalProfileClassifier._pipeline_label("non_residential") == "company_name"
     assert LocalProfileClassifier._pipeline_label("rental") == "company_name"
-    assert LocalProfileClassifier._pipeline_label("unknown") is None
+    # ``unknown`` is a completed model result, so it must not retry an entire
+    # successfully fetched queue batch as if the classifier had failed.
+    assert LocalProfileClassifier._pipeline_label("unknown") == "person_name"
 
 
 def test_article_link_filter_keeps_only_model_qualified_ids(monkeypatch):

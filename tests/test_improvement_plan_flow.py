@@ -1,16 +1,6 @@
-from datetime import datetime, timezone
-
 from x_influencer_discovery.discovery import extract_ranked_list_evidence, public_query_patterns
 from x_influencer_discovery.models import CandidateEvidence, TopicBrief
-from x_influencer_discovery.pipeline import (
-    _bm25_scores,
-    _balanced_shortlist,
-    _has_current_year_post,
-    _independent_source_count,
-    _is_requester_handle,
-    _matching_topic_post_count,
-    _ranking_document,
-)
+from x_influencer_discovery.pipeline import _ranking_document
 from x_influencer_discovery.discovery import Candidate
 from x_influencer_discovery.models import XProfile
 from x_influencer_discovery.x_post_search import build_latest_search_query, build_latest_search_url
@@ -60,28 +50,11 @@ def test_ranked_list_extraction_retains_order_and_context():
     assert items[0][1].source_name == "Ann Handley"
 
 
-def test_x_latest_search_is_post_based_and_current_year_is_an_eligibility_fact():
+def test_x_latest_search_is_post_based():
     query = build_latest_search_query("AI in Marketing")
     url = build_latest_search_url("AI in Marketing")
     assert query == '"AI in Marketing" min_faves:200 -is:retweet lang:en'
     assert "f=live" in url
-    assert _has_current_year_post(
-        [{"created_at": datetime.now(timezone.utc).isoformat()}],
-        datetime.now(timezone.utc).year,
-    )
-    assert not _has_current_year_post([{"created_at": "2025-01-01T00:00:00Z"}], 2026)
-
-
-def test_bm25_prefers_recent_topic_post_document():
-    scores = _bm25_scores(
-        {
-            "relevant": "marketing automation marketing strategy campaign",
-            "unrelated": "cooking travel photography",
-        },
-        ["Marketing", "Marketing Automation"],
-    )
-    assert scores["relevant"] == 1.0
-    assert scores["unrelated"] == 0.0
 
 
 def test_ranking_document_uses_bio_and_latest_five_posts_once():
@@ -103,16 +76,6 @@ def test_ranking_document_uses_bio_and_latest_five_posts_once():
     assert "post-6" in document and "post-2" in document
     assert "post-1" not in document and "pinned-copy" not in document
     assert document.count("post-6") == 1
-
-
-def test_single_topical_post_is_counted_once_across_five_post_sample():
-    posts = [
-        {"created_at": f"2026-08-{index:02d}T00:00:00Z", "text": "Mega Man game news"}
-        for index in range(1, 5)
-    ]
-    posts.append({"created_at": "2026-08-05T00:00:00Z", "text": "One marketing strategy mention"})
-
-    assert _matching_topic_post_count(posts, ["Marketing", "Marketing Strategy"]) == 1
 
 
 def test_candidate_evidence_omits_empty_fields_from_output_json():
@@ -165,47 +128,3 @@ def test_ranked_list_evidence_replaces_same_article_search_snippet():
     assert len(candidate.evidence) == 1
     assert candidate.evidence[0].type == "ranked_public_list"
     assert candidate.evidence[0].source_rank == 2
-
-
-def test_requester_handle_matches_company_regional_suffix():
-    assert _is_requester_handle("marketingeyeaus", "Marketing Eye", "marketingeye.com.au")
-    assert not _is_requester_handle("marketingexpert", "Marketing Eye", "marketingeye.com.au")
-
-
-def test_x_post_is_not_counted_as_independent_source_support():
-    candidate = Candidate("janedoe", evidence=[
-        CandidateEvidence(type="x_post", query="Marketing"),
-        CandidateEvidence(type="ranked_public_list", source_domain="x.feedspot.com"),
-    ])
-    assert _independent_source_count(candidate) == 1
-
-
-def test_detailed_shortlist_reserves_25_places_per_source_and_fills_shortage():
-    class Profile:
-        def __init__(self, handle):
-            self.handle = handle
-
-    public = [
-        (100 - index, Profile(f"public{index}"), Candidate(
-            f"public{index}", evidence=[CandidateEvidence(type="ranked_public_list")]
-        ))
-        for index in range(30)
-    ]
-    x_only = [
-        (70 - index, Profile(f"x{index}"), Candidate(
-            f"x{index}", evidence=[CandidateEvidence(type="x_post")]
-        ))
-        for index in range(30)
-    ]
-    ranked = sorted([*public, *x_only], key=lambda item: -item[0])
-
-    shortlist = _balanced_shortlist(ranked)
-
-    assert len(shortlist) == 50
-    assert sum(item[1].handle.startswith("public") for item in shortlist) == 25
-    assert sum(item[1].handle.startswith("x") for item in shortlist) == 25
-
-    shortage = _balanced_shortlist([*public[:10], *x_only[:40]])
-    assert len(shortage) == 40
-    assert sum(item[1].handle.startswith("public") for item in shortage) == 10
-    assert sum(item[1].handle.startswith("x") for item in shortage) == 30

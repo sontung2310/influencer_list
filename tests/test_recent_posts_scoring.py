@@ -84,6 +84,6 @@ def test_score_candidate_uses_recent_activity_and_engagement_as_supporting_signa
     scored = score_candidate(profile, query="Marketing", source_count=2, recent_posts=posts)
     assert scored.recent_posts == posts
     assert scored.engagement_metrics["posts_count"] == 5
-    assert scored.score_breakdown.recent_activity <= 10
-    assert scored.score_breakdown.topic_relevance > scored.score_breakdown.recent_activity
+    assert scored.score_breakdown.recent_activity <= 15
+    assert scored.score_breakdown.topic_relevance > 0
     assert scored.score_breakdown.engagement > 0

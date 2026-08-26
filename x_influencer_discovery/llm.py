@@ -10,6 +10,10 @@ from .models import XProfile
 logger = logging.getLogger(__name__)
 
 
+class ArticleFilterError(RuntimeError):
+    """The optional public-link filter could not produce a trustworthy answer."""
+
+
 class ArticleLinkFilter:
     """Use a small LLM classification pass to reject unrelated public articles."""
 
@@ -83,8 +87,7 @@ class ArticleLinkFilter:
                     if str(article_id) in valid_ids
                 )
         except Exception as exc:
-            logger.warning("Public article-link filtering failed; discarding unverified links: %s", exc)
-            return []
+            raise ArticleFilterError("public article-link filtering failed") from exc
 
         return [article for article in articles if article["id"] in qualified_ids]
 
@@ -95,6 +98,7 @@ class ProfileClassifier:
     def __init__(self, api_key: str | None, model: str = "gpt-5-nano"):
         self.api_key = api_key
         self.model = model
+        self._client = None
 
     def enabled(self) -> bool:
         return bool(self.api_key)
@@ -105,7 +109,9 @@ class ProfileClassifier:
             return {}
         try:
             from openai import OpenAI
-            client = OpenAI(api_key=self.api_key)
+            if self._client is None:
+                self._client = OpenAI(api_key=self.api_key)
+            client = self._client
             payloads = [
                 {"handle": p.handle, "name": p.name, "bio": p.bio, "followers": p.followers.estimated}
                 for p in profiles

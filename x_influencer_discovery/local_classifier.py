@@ -44,12 +44,20 @@ class LocalProfileClassifier:
             return {}
 
     @staticmethod
-    def _pipeline_label(model_label: str) -> str | None:
+    def _pipeline_label(model_label: str) -> str:
+        """Translate every model result into the pipeline's two valid labels.
+
+        The bundled model has an ``unknown`` class. That is a completed
+        inference result, not a classifier outage, and the downstream policy
+        already treats an unavailable label as ``person_name``. Returning the
+        same explicit fallback prevents one ``unknown`` account from retrying
+        every successfully fetched profile in its SQS batch.
+        """
         if model_label.lower() == "residential":
             return "person_name"
         if model_label.lower() in {"non_residential", "rental"}:
             return "company_name"
-        return None
+        return "person_name"
 
     def _load(self) -> None:
         if self._model is not None:

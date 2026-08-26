@@ -1,0 +1,56 @@
+{
+  "generated_at": "2026-08-23T13:16:54.448883+00:00",
+  "session_configured": true,
+  "query_search": null,
+  "profiles_requested": [
+    "https://x.com/thecoolissue"
+  ],
+  "profiles": [
+    {
+      "profile_url": "https://x.com/thecoolissue",
+      "profile_page": {
+        "status": "ok",
+        "requested_url": "https://x.com/thecoolissue",
+        "final_url": "https://x.com/thecoolissue",
+        "http_status": 200,
+        "page_title": "amanda (@THECOOLISSUE) / X",
+        "response_problem": null,
+        "session_configured": true,
+        "session_cookie_count": 1,
+        "identity_markers": {
+          "og_url": null,
+          "has_requested_handle": true,
+          "login_or_sign_in_visible": false,
+          "challenge_or_error_visible": false
+        },
+        "follower_surface": {
+          "followers_label_visible": true,
+          "parsed_follower_value": null,
+          "following_label_visible": true,
+          "parsed_following_value": null,
+          "rendered_link_samples": [
+            {
+              "text": "69.3K Followers",
+              "href": "/THECOOLISSUE/verified_followers",
+              "aria_label": null
+            }
+          ]
+        }
+      },
+      "profile_parse": {
+        "status": "error",
+        "error": "ProfileMarkupError: profile markup is missing the followers surface"
+      },
+      "recent_posts": {
+        "status": "skipped"
+      },
+      "diagnosis": "The page identity was visible but the current X markup did not satisfy the profile parser. Use parsed.error and page.follower_surface to update the extractor or increase the render wait."
+    }
+  ],
+  "summary": {
+    "requested": 1,
+    "profile_pages_ok": 1,
+    "profiles_parsed": 0,
+    "timelines_fetched": 0
+  }
+}
