@@ -1,4 +1,6 @@
-from x_influencer_discovery.relevance import hybrid_relevance, lexical_overlap
+import pytest
+
+from x_influencer_discovery.relevance import _keyword_weight, hybrid_relevance, lexical_overlap
 
 
 def test_lexical_overlap_weights_phrases_and_limits_each_term_to_one_hit_per_surface():
@@ -8,8 +10,8 @@ def test_lexical_overlap_weights_phrases_and_limits_each_term_to_one_hit_per_sur
         ["marketing", "marketing automation"],
     )
 
-    assert result["bio_coverage"] == 1.0
-    assert result["lexical_overlap"] == 0.45
+    assert result["bio_coverage"] == 0.5
+    assert result["lexical_overlap"] == 0.225
     assert result["bio_hits"] == ["marketing", "marketing automation"]
 
 
@@ -20,10 +22,87 @@ def test_lexical_overlap_uses_bio_post_average_and_post_consistency_weights():
         ["marketing", "marketing automation"],
     )
 
-    assert result["bio_coverage"] == 1.0
-    assert result["post_coverage"] == 0.125
+    assert result["bio_coverage"] == 0.5
+    assert result["post_coverage"] == 0.1333
     assert result["post_consistency"] == 0.5
-    assert result["lexical_overlap"] == 0.575
+    assert result["lexical_overlap"] == 0.3533
+
+
+def test_soft_keyword_weights_saturate_without_a_hard_cutoff():
+    assert _keyword_weight(1) == 1.0
+    assert _keyword_weight(6) == pytest.approx(12 / 7)
+    assert _keyword_weight(10) == pytest.approx(20 / 11)
+
+
+def test_repeated_bio_occurrences_do_not_increase_surface_score():
+    terms = [
+        "marketing strategy",
+        "marketing automation",
+        "b2b marketing",
+        "content marketing",
+        "marketing consulting",
+        "ai marketing",
+    ]
+    once = lexical_overlap("Marketing automation", [], terms)
+    repeated = lexical_overlap("Marketing automation marketing automation marketing", [], terms)
+    assert repeated["bio_coverage"] == once["bio_coverage"] == 0.2714
+
+
+def test_shared_generic_word_does_not_create_partial_credit_for_every_phrase():
+    terms = [
+        "marketing strategy",
+        "marketing automation",
+        "b2b marketing",
+        "content marketing",
+        "marketing consulting",
+        "ai marketing",
+    ]
+    result = lexical_overlap("Marketing leader", [], terms)
+    assert result["bio_coverage"] == 0.0
+    assert result["bio_hits"] == []
+
+
+def test_fixed_evidence_budget_is_stable_when_unrelated_terms_are_added():
+    terms = [
+        "marketing strategy",
+        "marketing automation",
+        "b2b marketing",
+        "content marketing",
+        "marketing consulting",
+        "ai marketing",
+    ]
+    expanded_terms = terms + ["sales", "finance", "operations", "recruiting", "legal"]
+    assert lexical_overlap("Marketing automation", [], terms)["bio_coverage"] == 0.2714
+    assert lexical_overlap("Marketing automation", [], expanded_terms)["bio_coverage"] == 0.2714
+
+
+def test_requested_bio_examples_use_full_and_distinctive_partial_matches():
+    terms = [
+        "marketing strategy",
+        "marketing automation",
+        "b2b marketing",
+        "content marketing",
+        "marketing consulting",
+        "ai marketing",
+    ]
+    first = lexical_overlap("Marketing leader focused on marketing automation", [], terms)
+    second = lexical_overlap("Applying AI on creating Marketing Strategy, CEO", [], terms)
+    third = lexical_overlap("Owner of 2 dogs", [], terms)
+
+    assert first["bio_coverage"] == 0.2714
+    assert second["bio_coverage"] == 0.4071
+    assert third["bio_coverage"] == 0.0
+
+
+def test_stop_words_are_excluded_from_weights_and_partial_matches():
+    terms = ["AI Trends in Marketing", "in sales"]
+
+    full = lexical_overlap("AI Trends in Marketing", [], terms)
+    stop_word_only = lexical_overlap("in", [], terms)
+
+    assert full["bio_coverage"] == 0.2
+    assert stop_word_only["bio_coverage"] == 0.0
+    assert stop_word_only["bio_hits"] == []
 
 
 def test_hybrid_relevance_normalizes_cosine_similarity_at_boundaries():

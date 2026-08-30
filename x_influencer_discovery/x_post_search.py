@@ -128,6 +128,8 @@ def enqueue_x_search_results(
     lanes: dict[str, list[PostAuthor]],
     related_terms: list[str],
     *,
+    company_id: str | None = None,
+    platform: str = "x",
     on_discovered: Callable[[str], None] | None = None,
 ) -> int:
     """Send every X Latest author through the common URL-only producer."""
@@ -137,7 +139,15 @@ def enqueue_x_search_results(
             profile_url = normalize_profile_url(f"https://x.com/{author.handle}")
             if on_discovered is not None:
                 on_discovered(profile_url)
-            sent += int(queue.send(profile_url))
+            try:
+                sent += int(queue.send(
+                    profile_url,
+                    company_id=company_id,
+                    platform=platform,
+                    handle=author.handle,
+                ))
+            except TypeError:
+                sent += int(queue.send(profile_url))
     return sent
 
 

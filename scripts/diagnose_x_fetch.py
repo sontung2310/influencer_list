@@ -25,11 +25,20 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from x_influencer_discovery.browser import _response_problem
 from x_influencer_discovery.config import Settings, load_settings
-from x_influencer_discovery.extractors import ProfileMarkupError, _count_before_label, _meta, extract_x_profile_from_html
+from x_influencer_discovery.extractors import (
+    ProfileMarkupError,
+    _count_before_label,
+    _meta,
+    extract_following_profile_urls,
+    extract_x_profile_from_html,
+)
 from x_influencer_discovery.queueing import normalize_profile_url
 from x_influencer_discovery.x_people_search import prepare_x_cookies
 from x_influencer_discovery.x_post_search import XPostSearcher
-from x_influencer_discovery.x_profile_posts import XRecentPostFetcher
+from x_influencer_discovery.x_profile_posts import (
+    XRecentPostFetcher,
+    _collect_following_surface_diagnostics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +191,88 @@ async def _probe_profile_page(profile_url: str, settings: Settings, wait_ms: int
     return result
 
 
+async def _probe_following_page(profile_url: str, settings: Settings, wait_ms: int) -> dict[str, Any]:
+    """Inspect the Following surface used by snowball, without queueing data."""
+    handle = profile_url.rstrip("/").rsplit("/", 1)[-1]
+    following_url = f"https://x.com/{handle}/following"
+    result: dict[str, Any] = {
+        "status": "error",
+        "requested_url": following_url,
+        "session_configured": bool(settings.x_session),
+    }
+    browser = None
+    context = None
+    try:
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=settings.headless)
+            context = await browser.new_context(viewport={"width": 1280, "height": 900})
+            cookies = prepare_x_cookies(settings.x_session or "")
+            if cookies:
+                await context.add_cookies(cookies)
+            page = await context.new_page()
+            page.set_default_timeout(30_000)
+            response = await page.goto(following_url, wait_until="domcontentloaded")
+            await page.wait_for_timeout(wait_ms)
+
+            surface = await _collect_following_surface_diagnostics(page)
+            hrefs = await page.locator('[data-testid="UserCell"] a[href]').evaluate_all(
+                "anchors => anchors.map(anchor => anchor.getAttribute('href')).filter(Boolean)"
+            )
+            following_urls = sorted(extract_following_profile_urls(hrefs, source_handle=handle))
+            markers = [str(marker) for marker in surface.get("visible_markers") or []]
+            explicit_shell_markers = [
+                marker for marker in markers
+                if marker in {"login_or_sign_in", "something_went_wrong", "try_again_later", "rate_limit"}
+            ]
+            if markers:
+                if following_urls:
+                    interpretation = (
+                        "The page rendered usable Following accounts; the current code should continue "
+                        "even though a page marker was detected."
+                    )
+                else:
+                    interpretation = (
+                        "No usable Following accounts were rendered and the page contains an access/error marker."
+                    )
+            elif following_urls:
+                interpretation = "The page rendered usable Following accounts and no marker was detected."
+            else:
+                interpretation = "No Following accounts or marker were detected; this may be an empty or not-yet-rendered page."
+
+            result = {
+                "status": "ok",
+                "requested_url": following_url,
+                "final_url": page.url,
+                "http_status": response.status if response else None,
+                "page_title": (await page.title())[:300],
+                "session_configured": bool(settings.x_session),
+                "session_cookie_count": len(cookies),
+                "following_surface": {
+                    **surface,
+                    "user_cell_href_count": len(hrefs),
+                    "following_profile_count": len(following_urls),
+                    "following_profile_samples": following_urls[:10],
+                    "current_code_would_stop": bool(markers) and not following_urls,
+                    "explicit_shell_markers": explicit_shell_markers,
+                    "interpretation": interpretation,
+                },
+            }
+            await context.close()
+            context = None
+            await browser.close()
+            browser = None
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if context:
+            await context.close()
+        if browser:
+            await browser.close()
+    return result
+
+
 async def _probe_profile(profile_url: str, settings: Settings, wait_ms: int, *, page_only: bool = False) -> dict[str, Any]:
     page = await _probe_profile_page(profile_url, settings, wait_ms)
     parsed: dict[str, Any] = {"status": "skipped"}
@@ -273,7 +364,30 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     probes = []
     for profile_url in profile_urls:
         logger.info("diagnosing X profile %s", profile_url)
-        probes.append(await _probe_profile(profile_url, settings, args.wait_ms, page_only=args.page_only))
+        if args.following_only:
+            probes.append({
+                "profile_url": profile_url,
+                "following_page": await _probe_following_page(profile_url, settings, args.wait_ms),
+            })
+        else:
+            probes.append(await _probe_profile(profile_url, settings, args.wait_ms, page_only=args.page_only))
+    if args.following_only:
+        following_pages = [item["following_page"] for item in probes]
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "session_configured": bool(settings.x_session),
+            "query_search": search,
+            "profiles_requested": profile_urls,
+            "profiles": probes,
+            "summary": {
+                "requested": len(profile_urls),
+                "following_pages_ok": sum(item["status"] == "ok" for item in following_pages),
+                "following_pages_current_code_would_stop": sum(
+                    item.get("following_surface", {}).get("current_code_would_stop", False)
+                    for item in following_pages
+                ),
+            },
+        }
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "session_configured": bool(settings.x_session),
@@ -298,6 +412,11 @@ def main() -> None:
     parser.add_argument("--search-scrolls", type=_non_negative_int, default=1, help="Additional X Latest scrolls when using --query (default: 1).")
     parser.add_argument("--wait-ms", type=_positive_int, default=3_500, help="Milliseconds to wait after X navigation (default: 3500).")
     parser.add_argument("--page-only", action="store_true", help="Inspect only the profile page; skip a second parse fetch and timeline fetch.")
+    parser.add_argument(
+        "--following-only",
+        action="store_true",
+        help="Inspect the authenticated Following page used by snowball; skip profile/timeline fetching.",
+    )
     parser.add_argument("--headed", action="store_true", help="Show the browser for login/challenge diagnosis.")
     parser.add_argument("--env-file", help="Environment file to load (default: .env).")
     parser.add_argument("--output", type=Path, default=Path("data/diagnostics/x_fetch_diagnostic.json"))

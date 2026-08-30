@@ -23,9 +23,10 @@ def test_single_word_match_requires_the_whole_word():
     assert lexical_match_strength("AI", "AI marketing") == 1.0
 
 
-def test_overlap_requires_exact_related_terms_without_partial_phrase_credit():
+def test_overlap_gives_partial_credit_for_a_distinctive_phrase_word():
     result = lexical_overlap("Telecom analyst", [], ["telecommunications", "network reliability"])
     assert result["lexical_overlap"] == 0.0
 
     result = lexical_overlap("Network analyst", [], ["network reliability"])
-    assert result["lexical_overlap"] == 0.0
+    assert result["bio_coverage"] == 0.1
+    assert result["lexical_overlap"] == 0.045

@@ -102,10 +102,28 @@ def test_score_candidate_uses_run_appearance_frequency_without_changing_relevanc
     ''')
     scored_low_sources = score_candidate(profile, query="AI", source_count=1)
     scored_many_sources = score_candidate(profile, query="AI", source_count=5)
+    assert scored_low_sources.score_breakdown.frequently_appeared == 1
+    assert scored_many_sources.score_breakdown.frequently_appeared == 5
     assert scored_many_sources.score_breakdown.frequently_appeared > scored_low_sources.score_breakdown.frequently_appeared
     assert scored_many_sources.score_breakdown.topic_relevance == scored_low_sources.score_breakdown.topic_relevance
     assert scored_many_sources.score_breakdown.total > scored_low_sources.score_breakdown.total
     assert "AI" in scored_many_sources.niche
+
+
+def test_score_candidate_uses_the_requested_100_point_allocation():
+    profile = extract_x_profile_from_html("janedoe", '''
+    <title>Jane Doe (@janedoe) / X</title>
+    <meta property="og:description" content="AI and machine learning educator. Deep learning.">
+    <div class="font-bold">1.7M</div><div>Followers</div>
+    ''')
+    scored = score_candidate(profile, query="AI", source_count=20)
+
+    assert scored.score_breakdown.topic_relevance <= 30
+    assert scored.score_breakdown.followers <= 30
+    assert scored.score_breakdown.frequently_appeared == 5
+    assert scored.score_breakdown.recent_activity <= 15
+    assert scored.score_breakdown.engagement <= 20
+    assert scored.score_breakdown.total <= 100
 
 
 def test_high_followers_and_discovery_appearance_do_not_create_topic_relevance():

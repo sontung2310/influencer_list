@@ -1,55 +1,112 @@
-"""Canonical profile URL and durable FIFO message primitives.
-
-The queue consumer/producer adapter is added in the durable-work phase.  These
-small value objects deliberately keep the SQS body limited to one normalized
-profile URL, as required by the queue contract.
-"""
+"""Platform-aware durable FIFO message and SQS primitives."""
 
 from __future__ import annotations
 
-import json
-import re
 import hashlib
+import json
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
 
-_PROFILE_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
-_HANDLE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+from .models import AccountRef
+from .platforms import (
+    account_group_id,
+    account_ref,
+    normalize_profile_url as _normalize_profile_url,
+    queue_name as platform_queue_name,
+    validate_platform,
+)
 
 
 def normalize_profile_url(value: str) -> str:
-    """Return the canonical X URL for a valid profile URL or handle.
+    """Backward-compatible X URL normalizer."""
 
-    Status, search, intent, and other non-profile paths are intentionally
-    rejected rather than silently converted into work items.
-    """
-    raw = value.strip()
-    if not raw:
-        raise ValueError("profile URL must not be empty")
-    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
-    if parsed.scheme not in {"http", "https"} or parsed.hostname not in _PROFILE_HOSTS:
-        raise ValueError(f"not an X profile URL: {value!r}")
-    parts = [part for part in parsed.path.split("/") if part]
-    if len(parts) != 1 or parsed.query or parsed.fragment or not _HANDLE.fullmatch(parts[0]):
-        raise ValueError(f"not an X profile URL: {value!r}")
-    return f"https://x.com/{parts[0].lower()}"
+    return _normalize_profile_url(value, "x")
 
 
 @dataclass(frozen=True)
 class QueueMessage:
-    """The complete, URL-only queue contract payload."""
+    """One platform-account evaluation job."""
 
     profile_url: str
+    company_id: str | None = None
+    platform: str = "x"
+    account_id: str | None = None
+    handle: str | None = None
 
     @classmethod
-    def from_url(cls, value: str) -> "QueueMessage":
-        return cls(profile_url=normalize_profile_url(value))
+    def from_url(
+        cls,
+        value: str,
+        *,
+        company_id: str | None = None,
+        platform: str = "x",
+        account_id: str | None = None,
+        handle: str | None = None,
+    ) -> "QueueMessage":
+        platform = validate_platform(platform)
+        canonical = _normalize_profile_url(value, platform)
+        reference = account_ref(
+            platform,
+            account_id=account_id,
+            handle=handle,
+            profile_url=canonical,
+        )
+        return cls(
+            profile_url=canonical,
+            company_id=str(company_id) if company_id is not None else None,
+            platform=platform,
+            account_id=reference.account_id,
+            handle=reference.handle,
+        )
+
+    @classmethod
+    def from_account(
+        cls,
+        *,
+        company_id: str,
+        platform: str,
+        account: AccountRef | dict[str, Any],
+    ) -> "QueueMessage":
+        values = account.to_dict() if isinstance(account, AccountRef) else dict(account)
+        profile_url = values.get("profile_url")
+        if not profile_url:
+            raise ValueError("queue account.profile_url is required")
+        return cls.from_url(
+            str(profile_url),
+            company_id=company_id,
+            platform=platform,
+            account_id=values.get("account_id"),
+            handle=values.get("handle"),
+        )
+
+    @property
+    def job_identity(self) -> str:
+        if self.account_id is None:
+            return f"{self.company_id or ''}:{self.platform}:{self.profile_url}"
+        return f"{self.company_id or ''}:{self.platform}:{self.account_id}"
+
+    @property
+    def account(self) -> AccountRef:
+        return AccountRef(
+            account_id=self.account_id or f"url:{self.profile_url}",
+            handle=self.handle,
+            profile_url=self.profile_url,
+        )
 
     def body(self) -> str:
-        return json.dumps({"profile_url": self.profile_url}, separators=(",", ":"))
+        if self.company_id is None:
+            return json.dumps({"profile_url": self.profile_url}, separators=(",", ":"))
+        return json.dumps(
+            {
+                "company_id": self.company_id,
+                "platform": self.platform,
+                "account": self.account.to_dict(),
+            },
+            separators=(",", ":"),
+        )
 
     @classmethod
     def from_body(cls, value: str) -> "QueueMessage":
@@ -57,35 +114,73 @@ class QueueMessage:
             parsed = json.loads(value)
         except (TypeError, json.JSONDecodeError) as exc:
             raise ValueError("queue message body is not valid JSON") from exc
-        if not isinstance(parsed, dict) or set(parsed) != {"profile_url"}:
-            raise ValueError("queue message body must contain only profile_url")
-        return cls.from_url(str(parsed["profile_url"]))
+        if not isinstance(parsed, dict):
+            raise ValueError("queue message body must be an object")
+        if set(parsed) == {"profile_url"}:
+            return cls.from_url(str(parsed["profile_url"]))
+        if set(parsed) != {"company_id", "platform", "account"}:
+            raise ValueError("queue message body must contain company_id, platform, and account")
+        if not isinstance(parsed["account"], dict):
+            raise ValueError("queue message account must be an object")
+        account = parsed["account"]
+        if set(account) - {"account_id", "handle", "profile_url"}:
+            raise ValueError("queue account contains unsupported fields")
+        if not account.get("profile_url"):
+            raise ValueError("queue account.profile_url is required")
+        if not parsed.get("company_id"):
+            raise ValueError("queue company_id must not be empty")
+        return cls.from_url(
+            str(account["profile_url"]),
+            company_id=str(parsed["company_id"]),
+            platform=str(parsed["platform"]),
+            account_id=str(account["account_id"]) if account.get("account_id") is not None else None,
+            handle=str(account["handle"]) if account.get("handle") is not None else None,
+        )
 
 
 @dataclass(frozen=True)
 class ReceivedProfileMessage:
-    """Transient SQS delivery metadata; it is never stored with a candidate."""
+    """Transient delivery metadata; it is never stored in MongoDB."""
 
     profile_url: str | None
     receipt_handle: str
     message_id: str
     receive_count: int
     parse_error: str | None = None
+    company_id: str | None = None
+    platform: str = "x"
+    account_id: str | None = None
+    handle: str | None = None
+
+    @property
+    def job_identity(self) -> str | None:
+        if not self.profile_url:
+            return None
+        account_id = self.account_id or f"url:{self.profile_url}"
+        return f"{self.company_id or ''}:{self.platform}:{account_id}"
+
+    @property
+    def account(self) -> AccountRef | None:
+        if not self.profile_url:
+            return None
+        return AccountRef(
+            account_id=self.account_id or f"url:{self.profile_url}",
+            handle=self.handle,
+            profile_url=self.profile_url,
+        )
 
 
 class DurableProfileQueue:
-    """SQS FIFO adapter for URL-only profile work.
-
-    The boto3 dependency is imported only for production construction, keeping
-    contract tests independent of AWS/LocalStack installation details.
-    """
+    """SQS FIFO adapter with one shared queue per platform."""
 
     def __init__(
         self,
         client: Any,
         *,
         queue_url: str,
-        company_slug: str,
+        company_slug: str | None = None,
+        company_id: str | None = None,
+        platform: str = "x",
         dlq_url: str | None = None,
         receive_batch_size: int = 10,
         receive_wait_time_seconds: int = 2,
@@ -94,10 +189,13 @@ class DurableProfileQueue:
         self.client = client
         self.queue_url = queue_url
         self.company_slug = company_slug
+        self.company_id = company_id
+        self.platform = validate_platform(platform)
         self.dlq_url = dlq_url
         self.receive_batch_size = min(10, max(1, receive_batch_size))
         self.receive_wait_time_seconds = min(20, max(0, receive_wait_time_seconds))
         self.visibility_timeout_seconds = visibility_timeout_seconds
+        self._seen_jobs: set[str] = set()
         self._seen_urls: set[str] = set()
         self._appearance_counts: dict[str, int] = {}
         self._run_id = uuid.uuid4().hex
@@ -111,13 +209,25 @@ class DurableProfileQueue:
 
     @staticmethod
     def profile_group_id(value: str) -> str:
-        """Return the stable FIFO group for one normalized profile URL."""
         profile_url = normalize_profile_url(value)
         return f"profile-{hashlib.sha256(profile_url.encode('utf-8')).hexdigest()}"
 
+    @staticmethod
+    def account_group_id(platform: str, account_id: str) -> str:
+        return account_group_id(platform, account_id)
+
     @classmethod
-    def from_settings(cls, settings: Any, company_name: str, *, client: Any | None = None) -> "DurableProfileQueue":
-        slug = cls.company_slug(company_name)
+    def from_settings(
+        cls,
+        settings: Any,
+        company_name: str | None = None,
+        *,
+        company_id: str | None = None,
+        platform: str = "x",
+        client: Any | None = None,
+    ) -> "DurableProfileQueue":
+        platform = validate_platform(platform)
+        resolved_company_id = company_id or (cls.company_slug(company_name) if company_name else None)
         if client is None:
             try:
                 import boto3
@@ -128,20 +238,21 @@ class DurableProfileQueue:
                     aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID", "test"),
                     aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY", "test"),
                 )
-            except Exception as exc:  # pragma: no cover - environment-specific SDK setup
+            except Exception as exc:  # pragma: no cover - environment-specific
                 raise RuntimeError("Unable to initialize the SQS client; install a compatible boto3/SSL stack") from exc
-        expected_name = f"{slug}-profile-urls.fifo"
+        expected_name = platform_queue_name(platform)
         name = settings.sqs_queue_name or expected_name
         if name != expected_name:
-            raise ValueError(f"SQS_QUEUE_NAME must be the company-scoped queue {expected_name}")
+            raise ValueError(f"SQS_QUEUE_NAME must be the platform queue {expected_name}")
         return cls.provision(
             client,
             queue_name=name,
-            company_slug=slug,
+            company_id=resolved_company_id,
+            platform=platform,
             receive_batch_size=settings.sqs_receive_batch_size,
             receive_wait_time_seconds=settings.sqs_receive_wait_time_seconds,
             visibility_timeout_seconds=settings.sqs_visibility_timeout_seconds,
-            max_receive_count=getattr(settings, "sqs_max_receive_count", 3),
+            max_receive_count=getattr(settings, "sqs_max_receive_count", 1),
         )
 
     @classmethod
@@ -150,13 +261,14 @@ class DurableProfileQueue:
         client: Any,
         *,
         queue_name: str,
-        company_slug: str,
+        company_slug: str | None = None,
+        company_id: str | None = None,
+        platform: str = "x",
         receive_batch_size: int = 10,
         receive_wait_time_seconds: int = 2,
         visibility_timeout_seconds: int = 180,
         max_receive_count: int = 1,
     ) -> "DurableProfileQueue":
-        """Create or reuse FIFO work and DLQ queues with redrive configured."""
         if not queue_name.endswith(".fifo"):
             raise ValueError("SQS profile queue names must end in .fifo")
         dlq_name = f"{queue_name[:-5]}-dlq.fifo"
@@ -168,13 +280,18 @@ class DurableProfileQueue:
             {
                 "FifoQueue": "true",
                 "VisibilityTimeout": str(visibility_timeout_seconds),
-                "RedrivePolicy": json.dumps({"deadLetterTargetArn": attrs["QueueArn"], "maxReceiveCount": str(max_receive_count)}),
+                "RedrivePolicy": json.dumps({
+                    "deadLetterTargetArn": attrs["QueueArn"],
+                    "maxReceiveCount": str(max_receive_count),
+                }),
             },
         )
         return cls(
             client,
             queue_url=queue_url,
             company_slug=company_slug,
+            company_id=company_id,
+            platform=platform,
             dlq_url=dlq_url,
             receive_batch_size=receive_batch_size,
             receive_wait_time_seconds=receive_wait_time_seconds,
@@ -195,45 +312,112 @@ class DurableProfileQueue:
             client.set_queue_attributes(QueueUrl=queue_url, Attributes=mutable)
         return queue_url
 
-    def send(self, value: str) -> bool:
-        """Send a direct-discovery URL and count its appearance for scoring."""
-        return self._send(value, count_appearance=True)
+    def send(
+        self,
+        value: str | QueueMessage,
+        *,
+        company_id: str | None = None,
+        platform: str | None = None,
+        account_id: str | None = None,
+        handle: str | None = None,
+    ) -> bool:
+        return self._send(value, True, company_id, platform, account_id, handle)
 
-    def send_snowball(self, value: str) -> bool:
-        """Send relationship work without turning parent provenance into score input."""
-        return self._send(value, count_appearance=False)
+    def send_snowball(
+        self,
+        value: str | QueueMessage,
+        *,
+        company_id: str | None = None,
+        platform: str | None = None,
+        account_id: str | None = None,
+        handle: str | None = None,
+    ) -> bool:
+        return self._send(value, False, company_id, platform, account_id, handle)
 
     def begin_run(self) -> None:
-        """Reset run-local producer state before a fresh discovery run."""
+        self._seen_jobs.clear()
         self._seen_urls.clear()
         self._appearance_counts.clear()
         self._run_id = uuid.uuid4().hex
 
-    def _send(self, value: str, *, count_appearance: bool) -> bool:
-        message = QueueMessage.from_url(value)
-        url = message.profile_url
-        if url in self._seen_urls:
+    def _message_for(
+        self,
+        value: str | QueueMessage,
+        company_id: str | None,
+        platform: str | None,
+        account_id: str | None,
+        handle: str | None,
+    ) -> QueueMessage:
+        if isinstance(value, QueueMessage):
+            if company_id is None and self.company_id is not None:
+                company_id = self.company_id
+            if platform is None:
+                platform = self.platform
+            if value.company_id == company_id and value.platform == platform:
+                return value
+            return QueueMessage.from_url(
+                value.profile_url,
+                company_id=company_id,
+                platform=platform or value.platform,
+                account_id=account_id or value.account_id,
+                handle=handle or value.handle,
+            )
+        return QueueMessage.from_url(
+            value,
+            company_id=company_id if company_id is not None else self.company_id,
+            platform=platform or self.platform,
+            account_id=account_id,
+            handle=handle,
+        )
+
+    def _send(
+        self,
+        value: str | QueueMessage,
+        count_appearance: bool,
+        company_id: str | None,
+        platform: str | None,
+        account_id: str | None,
+        handle: str | None,
+    ) -> bool:
+        message = self._message_for(value, company_id, platform, account_id, handle)
+        identity = message.job_identity
+        if identity in self._seen_jobs:
             if count_appearance:
-                self._appearance_counts[url] = self._appearance_counts.get(url, 0) + 1
+                self._appearance_counts[identity] = self._appearance_counts.get(identity, 0) + 1
             return False
-        self._seen_urls.add(url)
+        self._seen_jobs.add(identity)
+        self._seen_urls.add(message.profile_url)
+        group_id = (
+            self.profile_group_id(message.profile_url)
+            if message.company_id is None
+            else self.account_group_id(message.platform, message.account_id or f"url:{message.profile_url}")
+        )
         try:
             self.client.send_message(
                 QueueUrl=self.queue_url,
                 MessageBody=message.body(),
-                MessageGroupId=self.profile_group_id(url),
+                MessageGroupId=group_id,
                 MessageDeduplicationId=hashlib.sha256(
-                    f"{self._run_id}:{url}".encode("utf-8")
+                    f"{self._run_id}:{identity}".encode("utf-8")
                 ).hexdigest(),
             )
         except Exception:
-            self._seen_urls.discard(url)
+            self._seen_jobs.discard(identity)
+            self._seen_urls.discard(message.profile_url)
             raise
-        self._appearance_counts[url] = self._appearance_counts.get(url, 0) + int(count_appearance)
+        self._appearance_counts[identity] = self._appearance_counts.get(identity, 0) + int(count_appearance)
         return True
 
-    def appearance_count(self, value: str) -> int:
-        return self._appearance_counts.get(normalize_profile_url(value), 0)
+    def appearance_count(
+        self,
+        value: str,
+        *,
+        company_id: str | None = None,
+        platform: str | None = None,
+        account_id: str | None = None,
+    ) -> int:
+        message = self._message_for(value, company_id, platform, account_id, None)
+        return self._appearance_counts.get(message.job_identity, 0)
 
     def receive(self) -> list[ReceivedProfileMessage]:
         response = self.client.receive_message(
@@ -246,24 +430,46 @@ class DurableProfileQueue:
         output = []
         for raw in response.get("Messages", []):
             try:
-                profile_url = QueueMessage.from_body(raw.get("Body", "")).profile_url
+                parsed = QueueMessage.from_body(raw.get("Body", ""))
+                if parsed.company_id is None and self.company_id is not None:
+                    parsed = QueueMessage.from_url(
+                        parsed.profile_url,
+                        company_id=self.company_id,
+                        platform=self.platform,
+                        account_id=parsed.account_id,
+                        handle=parsed.handle,
+                    )
+                if parsed.platform != self.platform:
+                    raise ValueError("queue message platform does not match the queue")
                 message_group_id = raw.get("Attributes", {}).get("MessageGroupId")
-                if message_group_id not in {
+                allowed_groups = {
                     None,
-                    self.company_slug,  # Legacy messages sent before profile grouping.
-                    self.profile_group_id(profile_url),
-                }:
-                    raise ValueError("queue message group does not match the company")
+                    self.company_slug,
+                    self.profile_group_id(parsed.profile_url),
+                    self.account_group_id(parsed.platform, parsed.account_id or f"url:{parsed.profile_url}"),
+                }
+                if message_group_id not in allowed_groups:
+                    error = (
+                        "queue message group does not match the company"
+                        if self.company_id is None and self.company_slug
+                        else "queue message group does not match the platform account"
+                    )
+                    raise ValueError(error)
                 parse_error = None
             except ValueError as exc:
-                profile_url = None
+                parsed = None
                 parse_error = str(exc)
+            attributes = raw.get("Attributes", {})
             output.append(ReceivedProfileMessage(
-                profile_url,
+                parsed.profile_url if parsed else None,
                 raw["ReceiptHandle"],
                 raw.get("MessageId", ""),
-                int(raw.get("Attributes", {}).get("ApproximateReceiveCount", 1)),
+                int(attributes.get("ApproximateReceiveCount", 1)),
                 parse_error,
+                parsed.company_id if parsed else None,
+                parsed.platform if parsed else self.platform,
+                parsed.account_id if parsed and (parsed.company_id is not None or self.company_id is not None) else None,
+                parsed.handle if parsed and (parsed.company_id is not None or self.company_id is not None) else None,
             ))
         return output
 
@@ -271,7 +477,6 @@ class DurableProfileQueue:
         self.client.delete_message(QueueUrl=self.queue_url, ReceiptHandle=message.receipt_handle)
 
     def extend_visibility(self, message: ReceivedProfileMessage) -> None:
-        """Keep a long-running sequential browser task invisible to other workers."""
         self.client.change_message_visibility(
             QueueUrl=self.queue_url,
             ReceiptHandle=message.receipt_handle,
@@ -279,13 +484,6 @@ class DurableProfileQueue:
         )
 
     def release_for_retry(self, message: ReceivedProfileMessage) -> None:
-        """Release a known technical failure for immediate DLQ redrive.
-
-        The message is intentionally not acknowledged. With the fast-fail
-        receive limit of one, its next SQS delivery is redriven to the DLQ;
-        the consumer skips any over-limit delivery rather than fetching X
-        again. Releasing it avoids retaining the 180-second crash lease.
-        """
         self.client.change_message_visibility(
             QueueUrl=self.queue_url,
             ReceiptHandle=message.receipt_handle,
@@ -293,25 +491,26 @@ class DurableProfileQueue:
         )
 
     def defer_for_manual_resume(self, message: ReceivedProfileMessage) -> bool:
-        """Put untouched received work back before acknowledging this delivery.
-
-        This deliberately bypasses run-local producer de-duplication: it is a
-        handoff of an already received URL, not a new discovery source.  The
-        fresh FIFO de-duplication ID prevents SQS from suppressing the
-        replacement.  Sending first means an interruption cannot lose the
-        URL; if acknowledgement fails, the original may later redrive but the
-        replacement remains available and the normal idempotent consumer makes
-        that duplicate safe.
-        """
         if not message.profile_url:
             raise ValueError("cannot defer a queue message without a profile URL")
-        replacement = QueueMessage.from_url(message.profile_url)
+        replacement = QueueMessage.from_url(
+            message.profile_url,
+            company_id=message.company_id or self.company_id,
+            platform=message.platform or self.platform,
+            account_id=message.account_id,
+            handle=message.handle,
+        )
+        group_id = (
+            self.profile_group_id(replacement.profile_url)
+            if replacement.company_id is None
+            else self.account_group_id(replacement.platform, replacement.account_id or f"url:{replacement.profile_url}")
+        )
         self.client.send_message(
             QueueUrl=self.queue_url,
             MessageBody=replacement.body(),
-            MessageGroupId=self.profile_group_id(replacement.profile_url),
+            MessageGroupId=group_id,
             MessageDeduplicationId=hashlib.sha256(
-                f"{self._run_id}:deferred:{message.message_id}:{uuid.uuid4().hex}:{replacement.profile_url}".encode("utf-8")
+                f"{self._run_id}:deferred:{message.message_id}:{uuid.uuid4().hex}:{replacement.job_identity}".encode("utf-8")
             ).hexdigest(),
         )
         self.acknowledge(message)

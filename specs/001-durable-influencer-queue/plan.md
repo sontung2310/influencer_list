@@ -236,6 +236,28 @@ embedding, parser, scoring, and queue components independently testable.
 
 ## Rollout and Verification
 
+## Implementation Notes
+
+The implementation keeps a small compatibility boundary during migration:
+
+- The normal runtime path uses `influencer_candidates` and
+  `<platform>-profile-jobs.fifo`. The old `CompanyCandidateStore` and URL-only
+  queue body remain readable only so old fixtures and source queues can be
+  migrated or rolled back safely.
+- `--company-id` is accepted by the CLI and is the persisted/queue identity.
+  If an older invocation omits it, the implementation derives a stable slug
+  from `--company-name` until those callers are updated.
+- The existing X fetcher retains its bounded two-attempt browser boundary.
+  `X_LOCAL_RETRY_DELAY_SECONDS` defaults to `0`; the account-level timeout and
+  immediate SQS release ensure a failed account does not introduce a queue-wide
+  retry wait. `SQS_MAX_RECEIVE_COUNT=1` preserves the approved fast-fail DLQ
+  behavior.
+- TikTok and Instagram have URL/account normalization and queue contracts, but
+  their fetchers are intentionally not enabled by this feature.
+
+The final LocalStack rehearsal and authenticated quickstart smoke test remain
+rollout checks rather than being run automatically in the offline test suite.
+
 The safe rollout order is:
 
 ```text

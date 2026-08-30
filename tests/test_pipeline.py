@@ -15,6 +15,7 @@ from x_influencer_discovery.browser import FetchResult
 from x_influencer_discovery.pipeline import FetchedProfile, PendingQueueWorkError, RunMetrics, SequentialProfileWorker, consume_profile_batch, produce_public_discovery, produce_x_discovery, run_durable_pipeline
 from x_influencer_discovery.queueing import ReceivedProfileMessage
 from x_influencer_discovery.extractors import SnowballRelationships
+from x_influencer_discovery.x_profile_posts import XFollowingRateLimitError
 from x_influencer_discovery.worker_lock import ExclusiveLocalXWorkerLock, XWorkerLockUnavailableError
 
 
@@ -75,11 +76,11 @@ def test_worker_retries_a_transient_profile_shell_with_a_fresh_browser(monkeypat
     assert "handle=@janedoe state=fetch_retry_scheduled attempt=2/2 delay_seconds=0" in caplog.text
 
 
-def test_worker_uses_anonymous_profile_reads_and_authenticated_timeline_reads():
+def test_worker_uses_authenticated_profile_and_timeline_reads():
     settings = Settings(x_session="auth_token=example")
     worker = SequentialProfileWorker(settings)
 
-    assert worker.profile_fetcher.x_session is None
+    assert worker.profile_fetcher.x_session == "auth_token=example"
     assert worker.post_fetcher.x_session == "auth_token=example"
 
 
@@ -159,6 +160,115 @@ def test_worker_retries_an_unhydrated_timeline_once(monkeypatch, caplog):
     assert worker.post_fetcher.calls == 2
     assert "handle=@janedoe state=timeline_fetch_failed attempt=1/2" in caplog.text
     assert "handle=@janedoe state=timeline_fetch_retry_scheduled attempt=2/2 delay_seconds=0" in caplog.text
+
+
+def test_worker_paces_between_different_handles_but_not_same_handle_retry(monkeypatch, caplog):
+    class ProfileFetcher:
+        async def fetch_one(self, url):
+            return FetchResult(url=url, html=_profile_html(), status="ok")
+
+    class PostFetcher:
+        async def fetch_one(self, _handle, posts_per_profile):
+            return _current_posts()
+
+    delays = []
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(pipeline_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(pipeline_module.random, "uniform", lambda _minimum, _maximum: 4.0)
+    caplog.set_level(logging.INFO, logger="x_influencer_discovery.pipeline")
+    worker = SequentialProfileWorker(
+        Settings(
+            x_handle_delay_min_seconds=3,
+            x_handle_delay_max_seconds=6,
+        )
+    )
+    worker.profile_fetcher = ProfileFetcher()
+    worker.post_fetcher = PostFetcher()
+
+    async def run():
+        await worker.wait_before_handle("https://x.com/janedoe")
+        await worker.wait_before_handle("https://x.com/janedoe")
+        await worker.wait_before_handle("https://x.com/john_doe")
+
+    asyncio.run(run())
+
+    assert delays == [4.0]
+    assert "X handle pacing: waiting 4.00s before @john_doe" in caplog.text
+
+
+def test_worker_hands_access_error_shell_to_batch_recovery_without_immediate_retry():
+    class ProfileFetcher:
+        async def fetch_one(self, url):
+            return FetchResult(url=url, html=_profile_html(), status="ok")
+
+    class PostFetcher:
+        def __init__(self):
+            self.calls = 0
+
+        async def fetch_one(self, _handle, posts_per_profile):
+            self.calls += 1
+            raise pipeline_module.XAccessShellRecoveryRequired(
+                "timeline markup contains no tweet articles [surface_state=access_or_error_shell]"
+            )
+
+    worker = SequentialProfileWorker(Settings())
+    worker.profile_fetcher = ProfileFetcher()
+    worker.post_fetcher = PostFetcher()
+
+    with pytest.raises(pipeline_module.XAccessShellRecoveryRequired):
+        asyncio.run(worker.fetch("https://x.com/janedoe"))
+
+    assert worker.post_fetcher.calls == 1
+
+
+def test_pipeline_reopens_context_and_retries_access_error_shell_after_cooldown(monkeypatch, caplog):
+    events = []
+    wait_for_timeouts = []
+
+    class Worker:
+        def __init__(self):
+            self.calls = 0
+
+        async def fetch(self, _url):
+            self.calls += 1
+            if self.calls == 1:
+                raise pipeline_module.XAccessShellRecoveryRequired(
+                    "timeline markup contains no tweet articles [surface_state=access_or_error_shell]"
+                )
+            return FetchedProfile(_profile(), _current_posts())
+
+        async def close_batch_context(self):
+            events.append("closed")
+
+        async def open_batch_context(self):
+            events.append("opened")
+
+    async def run():
+        monkeypatch.setattr(pipeline_module, "_X_ACCESS_SHELL_COOLDOWN_SECONDS", 300)
+        monkeypatch.setattr(pipeline_module.asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(pipeline_module.asyncio, "wait_for", fake_wait_for)
+        return await pipeline_module._fetch_profile_with_access_shell_recovery(
+            Worker(), ReceivedProfileMessage("https://x.com/janedoe", "receipt", "1", 1), Settings()
+        )
+
+    async def fake_sleep(seconds):
+        events.append(("slept", seconds))
+
+    async def fake_wait_for(awaitable, timeout):
+        wait_for_timeouts.append(timeout)
+        return await awaitable
+
+    caplog.set_level(logging.INFO, logger="x_influencer_discovery.pipeline")
+    outcome = asyncio.run(run())
+
+    assert outcome.profile is not None
+    assert events == ["closed", ("slept", 300), "opened"]
+    assert wait_for_timeouts == [30, 30]
+    assert "====== Get rate limiting, cooling for 5 minutes then try again ======" in caplog.text
+    assert "state=access_shell_recovery_started attempt=2/2" in caplog.text
 
 
 def test_worker_fast_fails_after_two_transient_timeline_attempts(monkeypatch):
@@ -322,6 +432,19 @@ def test_consumer_fetches_sequentially_batches_classification_and_acknowledges_o
     class FakeWorker:
         def __init__(self):
             self.urls = []
+            self.context_events = []
+
+        def batch_context(self):
+            worker = self
+
+            class Context:
+                async def __aenter__(self):
+                    worker.context_events.append("opened")
+
+                async def __aexit__(self, *_args):
+                    worker.context_events.append("closed")
+
+            return Context()
 
         async def fetch(self, url):
             self.urls.append(url)
@@ -369,6 +492,7 @@ def test_consumer_fetches_sequentially_batches_classification_and_acknowledges_o
     ))
 
     assert worker.urls == ["https://x.com/janedoe", "https://x.com/broken"]
+    assert worker.context_events == ["opened", "closed"]
     assert classifier.batches == [["janedoe"]]
     assert queue.acknowledged == ["good"]
     assert queue.released == ["broken"]
@@ -847,6 +971,29 @@ def test_durable_composition_root_returns_the_persisted_company_leaderboard(tmp_
     }
     assert report["evaluated"]["eligible"][0]["handle"] == "janedoe"
     assert report["retry"] == {"count": 0, "handles": []}
+
+
+def test_durable_leaderboard_helper_passes_configured_freshness_window():
+    captured = {}
+
+    class Store:
+        def leaderboard(self, **kwargs):
+            captured.update(kwargs)
+            return []
+
+    assert pipeline_module._store_leaderboard(
+        Store(),
+        company_id="company_a",
+        platform="x",
+        limit=10,
+        max_age_days=45,
+    ) == []
+    assert captured == {
+        "company_id": "company_a",
+        "platform": "x",
+        "limit": 10,
+        "max_age_days": 45,
+    }
 
 
 def test_three_consecutive_x_fetch_failures_fast_fail_then_stop_and_defer_untouched_messages(tmp_path):
@@ -1884,12 +2031,84 @@ def test_snowball_failure_does_not_redrive_an_already_persisted_parent():
     stats = __import__("asyncio").run(consume_profile_batch(
         queue, Worker(), Classifier(), Matcher(), Store(),
         related_terms=["marketing"], company_name="Acme", company_domain="acme.com",
-        settings=Settings(company_summary="Marketing company", enable_snowball=True),
+        settings=Settings(
+            company_summary="Marketing company",
+            enable_snowball=True,
+            good_hybrid_relevance_threshold=0.40,
+        ),
     ))
 
     assert queue.acknowledged == ["receipt"]
     assert stats["retried"] == 0
     assert stats["snowball_failed"] == 1
+
+
+def test_snowball_following_rate_limit_stops_after_acknowledging_persisted_parent():
+    class Queue:
+        def __init__(self):
+            self.acknowledged = []
+            self.sent = []
+
+        def receive(self):
+            return [ReceivedProfileMessage("https://x.com/janedoe", "receipt", "1", 1)]
+
+        def acknowledge(self, message):
+            self.acknowledged.append(message.receipt_handle)
+
+        def appearance_count(self, _url):
+            return 1
+
+        def send_snowball(self, url):
+            self.sent.append(url)
+            return True
+
+    class Worker:
+        async def fetch(self, _url):
+            return FetchedProfile(_profile(), _current_posts())
+
+        async def fetch_relationships(self, *_args):
+            raise XFollowingRateLimitError(
+                "janedoe",
+                {"https://x.com/secondperson"},
+                {"visible_markers": ["rate_limit"], "user_cell_count": 0},
+            )
+
+    class Classifier:
+        def classify_profiles(self, _profiles):
+            return {"janedoe": "person_name"}
+
+    class Matcher:
+        def document_similarities(self, *_args, **_kwargs):
+            return {"janedoe": 0.2}
+
+    class Store:
+        def upsert(self, *_args, **_kwargs):
+            return "inserted"
+
+        def delete(self, _url):
+            return False
+
+    queue = Queue()
+    stats = asyncio.run(consume_profile_batch(
+        queue,
+        Worker(),
+        Classifier(),
+        Matcher(),
+        Store(),
+        related_terms=["marketing"],
+        company_name="Acme",
+        company_domain="acme.com",
+        settings=Settings(
+            company_summary="Marketing company",
+            enable_snowball=True,
+            good_hybrid_relevance_threshold=0.40,
+        ),
+    ))
+
+    assert stats["snowball_rate_limited"] == 1
+    assert stats["retried"] == 0
+    assert queue.acknowledged == ["receipt"]
+    assert queue.sent == ["https://x.com/secondperson"]
 
 
 def test_batch_visibility_heartbeat_covers_model_and_snowball_work_before_acknowledgement():

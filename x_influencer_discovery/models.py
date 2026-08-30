@@ -65,6 +65,26 @@ class CountValue:
 
 
 @dataclass(frozen=True)
+class AccountRef:
+    """Platform-neutral identity and current public locator for an account."""
+
+    account_id: str
+    handle: str | None = None
+    profile_url: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            key: value
+            for key, value in {
+                "account_id": self.account_id,
+                "handle": self.handle,
+                "profile_url": self.profile_url,
+            }.items()
+            if value is not None
+        }
+
+
+@dataclass(frozen=True)
 class RenderedProfileSurface:
     """Public metadata read from X's authenticated, rendered profile DOM.
 
@@ -110,6 +130,8 @@ class XProfile:
     recent_activity: RecentActivity = field(default_factory=lambda: RecentActivity(status="unknown_public_html_limited", evidence="Static public X HTML did not expose reliable recent posts."))
     discovery_sources: list[str] = field(default_factory=list)
     error: str | None = None
+    platform: str = "x"
+    account_id: str | None = None
 
 
 @dataclass

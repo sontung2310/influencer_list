@@ -6,31 +6,88 @@ never change another profile's relevance or score.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
-from .querying import term_matches_text
+from .querying import STOPWORDS, lexical_match_details, normalize_lexical_text
 
 
-def _term_weight(term: str) -> int:
-    """Give an explicit multi-word phrase more weight than a single term."""
-    return 3 if len(term.split()) > 1 else 1
+def _keyword_weight(distinct_term_count: int) -> float:
+    """Saturate repeated keyword importance without an abrupt hard cap."""
+    return 2.0 * distinct_term_count / (distinct_term_count + 1)
+
+
+def _prepare_terms(related_terms: list[str]) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Return display term, normalized key, and unique normalized words."""
+    prepared: list[tuple[str, str, tuple[str, ...]]] = []
+    seen: set[str] = set()
+    for raw_term in related_terms:
+        display_term = " ".join(str(raw_term).split())
+        normalized_term = normalize_lexical_text(display_term)
+        if not normalized_term or normalized_term in seen:
+            continue
+        seen.add(normalized_term)
+        words = tuple(dict.fromkeys(
+            word for word in normalized_term.split()
+            if word not in STOPWORDS
+        ))
+        if not words:
+            continue
+        prepared.append((display_term, normalized_term, words))
+    return prepared
+
+
+def _term_weights(
+    related_terms: list[str],
+) -> tuple[list[tuple[str, str, tuple[str, ...]]], dict[str, float], dict[str, int]]:
+    prepared = _prepare_terms(related_terms)
+    distinct_term_counts: Counter[str] = Counter(
+        word
+        for _, _, words in prepared
+        for word in set(words)
+    )
+    word_weights = {
+        word: _keyword_weight(count)
+        for word, count in distinct_term_counts.items()
+    }
+    phrase_weights = {
+        normalized_term: sum(word_weights[word] for word in words) / len(words)
+        for _, normalized_term, words in prepared
+    }
+    return prepared, phrase_weights, dict(distinct_term_counts)
 
 
 def _coverage(text: str, related_terms: list[str]) -> tuple[float, list[str]]:
-    normalized_terms = list(dict.fromkeys(term.strip() for term in related_terms if term.strip()))
-    total_weight = sum(_term_weight(term) for term in normalized_terms)
-    if not total_weight:
+    prepared, phrase_weights, distinct_term_counts = _term_weights(related_terms)
+    if not prepared:
         return 0.0, []
-    hits = [term for term in normalized_terms if term_matches_text(term, text or "")]
-    return sum(_term_weight(term) for term in hits) / total_weight, hits
+
+    matched_weight = 0.0
+    hits: list[str] = []
+    for display_term, normalized_term, _ in prepared:
+        strength, matched_words = lexical_match_details(normalized_term, text or "")
+        if not strength:
+            continue
+        # A shared generic word such as "marketing" must not create half-credit
+        # for every phrase containing it. Partial credit needs a distinctive
+        # non-stop word that appears in only one configured term.
+        matched_content_words = matched_words - STOPWORDS
+        if strength < 1.0 and not any(
+            distinct_term_counts[word] == 1 for word in matched_content_words
+        ):
+            continue
+        matched_weight += phrase_weights[normalized_term] * strength
+        hits.append(display_term)
+
+    return round(min(1.0, matched_weight / 5.0), 4), hits
 
 
 def lexical_overlap(bio: str, posts: list[dict[str, Any]], related_terms: list[str]) -> dict[str, Any]:
-    """Calculate weighted exact-term coverage across a bio and up to five posts.
+    """Calculate weighted keyword evidence across a bio and up to five posts.
 
     A term contributes once per evidence surface, regardless of repeats. The
-    fixed aggregation is 45% bio coverage, 40% average post coverage, and 15%
-    post consistency.
+    fixed five-point evidence budget normalizes each surface. The aggregation
+    is 45% bio coverage, 40% average post coverage, and 15% post consistency.
     """
     bio_coverage, bio_hits = _coverage(bio, related_terms)
     surfaces = [_coverage(str(post.get("text") or ""), related_terms) for post in posts[:5]]

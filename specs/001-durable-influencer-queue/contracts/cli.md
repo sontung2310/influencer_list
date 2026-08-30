@@ -35,6 +35,11 @@ retry wait.
 
 ```text
 MONGODB_URL=mongodb://localhost:27017/influencer_discovery
+DATABASE_HOST=<dashboard-mongo-host>
+DATABASE_NAME=<dashboard-database>
+DATABASE_USERNAME=<dashboard-mongo-user>
+DATABASE_PASSWORD=<dashboard-mongo-password>
+LEADERBOARD_MAX_AGE_DAYS=30
 SQS_ENDPOINT_URL=http://localhost:4566
 SQS_QUEUE_NAME=x-profile-jobs.fifo
 SQS_VISIBILITY_TIMEOUT_SECONDS=180
@@ -62,6 +67,11 @@ by the migration or compatibility path.
 starting new discovery sources. A normal run refuses a non-empty queue unless
 the operator explicitly requests resume. No automatic process restart is
 permitted.
+
+The `export` command requires `--company-domain`, selects only candidates
+updated within `LEADERBOARD_MAX_AGE_DAYS`, and publishes the mapped X rows to
+the dashboard MongoDB document for that domain. `--dry-run` validates the
+payload without replacing the dashboard array.
 
 ## Migration Command Contract
 

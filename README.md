@@ -1,31 +1,21 @@
-# X Influencer Discovery
+# Platform-Aware Influencer Discovery
 
-This project discovers X profiles for one company, evaluates each profile
-independently, and stores a current company leaderboard. It uses a durable
-LocalStack SQS FIFO queue so interrupted browser work can resume safely.
+This pipeline discovers influencer accounts, evaluates them for a company,
+and stores the current results in one shared MongoDB collection. X is currently
+implemented; Instagram and TikTok have reserved contracts for future adapters.
 
 ```text
-X Latest + public articles
-          │ normalized profile URL only
-          ▼
-per-profile FIFO groups ──► one locked sequential X worker ──► current Mongo leaderboard
-              │                                                  (one document/profile)
-              └── independent retries / DLQ
+X/public discovery
+        │ company_id + platform + account
+        ▼
+shared platform FIFO queue ──► sequential X worker ──► influencer_candidates
+        │                              │
+        └── independent account groups └── retry / DLQ
 ```
-
-The queue body contains only `{"profile_url":"https://x.com/<handle>"}`.
-Mongo stores current profile fields, up to five recent posts, the latest score,
-and update time—never queue history, article evidence, or snowball parents.
-Duplicate sends collapse within a run; a transient producer-only run ID lets a
-later run resubmit the same URL immediately. Before a discovery source submits
-a URL, a stored eligible candidate updated in the previous 24 hours is skipped;
-an older candidate is submitted and refreshed. Messages already in the queue
-are processed normally. Ineligible profiles are not retained and are evaluated
-when rediscovered.
 
 ## Setup
 
-Install Python dependencies and Chromium:
+Requirements: Python 3.11+, Docker, MongoDB, and LocalStack.
 
 ```bash
 python3 -m venv .venv
@@ -35,69 +25,120 @@ python -m playwright install chromium
 cp .env.example .env
 ```
 
-Start local services. The named volumes preserve data across container restarts.
+Start MongoDB and LocalStack SQS:
 
 ```bash
-docker volume create influencer-localstack
 docker run --name influencer-localstack -p 4566:4566 \
   -e SERVICES=sqs -e PERSISTENCE=1 \
-  -v influencer-localstack:/var/lib/localstack \
   localstack/localstack:3
 
-docker volume create influencer-mongo
 docker run --rm --name influencer-mongo -p 27017:27017 \
   -v influencer-mongo:/data/db mongo:7
 ```
 
-Set the required values in `.env`. LocalStack accepts the included dummy AWS
-credentials; `MONGODB_URL`, `COMPANY_SUMMARY`, and the company CLI inputs are
-required for a durable run.
+Set at least these values in `.env`:
 
 ```dotenv
 MONGODB_URL=mongodb://localhost:27017/influencer_discovery
+# Dashboard destination MongoDB used by `export`.
+DATABASE_HOST=<dashboard-mongo-host>
+DATABASE_NAME=<dashboard-database>
+DATABASE_USERNAME=<dashboard-mongo-user>
+DATABASE_PASSWORD=<dashboard-mongo-password>
 SQS_ENDPOINT_URL=http://localhost:4566
-AWS_ACCESS_KEY_ID=test
-AWS_SECRET_ACCESS_KEY=test
-AWS_DEFAULT_REGION=us-east-1
-AWS_EC2_METADATA_DISABLED=true
+SQS_QUEUE_NAME=x-profile-jobs.fifo
+PLATFORM=x
 COMPANY_SUMMARY="A concise description of the company and its work"
-MINIMUM_FOLLOWERS=10000
-MINIMUM_RELEVANCE_SCORE=0.20
-GOOD_HYBRID_RELEVANCE_THRESHOLD=0.45
-ENABLE_SNOWBALL=false
-FOLLOWING_MAX_SCROLLS=8
-PLAYWRIGHT_CONCURRENCY=1
-SQS_RECEIVE_WAIT_TIME_SECONDS=2
-SQS_IDLE_POLL_SECONDS=5
-X_WORKER_LOCK_PATH=/tmp/x-influencer-discovery.x-worker.lock
-X_FETCH_LOG_DIR=logs
-X_ACCESS_FAILURE_STREAK_LIMIT=3
+X_BROWSER_SESSION=
+ACCOUNT_ATTEMPT_TIMEOUT_SECONDS=30
+SQS_VISIBILITY_TIMEOUT_SECONDS=180
+SQS_MAX_RECEIVE_COUNT=1
+LEADERBOARD_MAX_AGE_DAYS=30
 ```
 
-The queue is created automatically as
-`<company-slug>-profile-urls.fifo` with a matching `-dlq.fifo` queue. If you
-set `SQS_QUEUE_NAME`, it must match that exact company-scoped name.
+The remaining defaults are available in [.env.example](.env.example).
 
-Each message has a deterministic FIFO group derived from its profile URL. If
-one URL is retrying, other URLs can still be received. The body stays URL-only.
-Before any X browser action, the command acquires the host-global lock at
-`X_WORKER_LOCK_PATH`; a second local `run` command exits safely instead of
-opening a concurrent X session.
+## Database design
 
-For the persistence rollout check, stop and restart the same container after
-submitting a test message:
+All companies and platforms use:
 
-```bash
-docker restart influencer-localstack
+```text
+influencer_discovery.influencer_candidates
 ```
 
-## Run discovery
+One document represents one `company_id + platform + account.account_id`
+relationship. The same account can therefore appear once for Company A and
+once for Company B.
 
-Supply a company identity, required semantic summary, and explicit related
-terms. The terms are not inferred with an LLM.
+```json
+{
+  "company_id": "company_marketing_eye",
+  "platform": "x",
+  "account": {
+    "account_id": "123456789",
+    "handle": "chiefmartec",
+    "profile_url": "https://x.com/chiefmartec"
+  },
+  "profile": {
+    "display_name": "Scott Brinker",
+    "bio": "Analyst and advisor",
+    "avatar_url": "https://...",
+    "followers": 43092,
+    "following": 8892
+  },
+  "platform_data": {
+    "recent_posts": []
+  },
+  "evaluation": {
+    "status": "eligible",
+    "latest_final_score": 82,
+    "score_breakdown": {}
+  },
+  "updated_at": "2026-08-21T00:00:00Z",
+  "schema_version": 1
+}
+```
+
+Common fields belong in `profile`. Platform-specific fields belong in
+`platform_data`. `account_key` and `last_evaluated_at` are not stored.
+
+## Queue design
+
+There is one shared FIFO queue per platform:
+
+```text
+x-profile-jobs.fifo
+x-profile-jobs-dlq.fifo
+```
+
+Each message contains:
+
+```json
+{
+  "company_id": "company_marketing_eye",
+  "platform": "x",
+  "account": {
+    "account_id": "123456789",
+    "handle": "chiefmartec",
+    "profile_url": "https://x.com/chiefmartec"
+  }
+}
+```
+
+Messages use independent FIFO groups per platform account. If B fails or times
+out, B is released immediately and C/D can continue. The same account for a
+different company is a separate job. A technical failure is tried within the
+bounded account attempt, then released immediately; with
+`SQS_MAX_RECEIVE_COUNT=1`, it follows the DLQ path. The X worker remains
+sequential and protected by the local worker lock.
+
+## Start the pipeline
+
+Run a new discovery job:
 
 ```bash
 python -m x_influencer_discovery run \
+  --company-id company_marketing_eye \
   --company-name "Marketing Eye" \
   --company-domain marketingeye.com.au \
   --company-summary "Marketing strategy and marketing automation consultancy" \
@@ -107,119 +148,122 @@ python -m x_influencer_discovery run \
   --output data/influencers/marketing_x_influencers.json
 ```
 
-`--query`/`--n` remain aliases for `--field`/`--limit`. Use
-`--enable-snowball` only after the base queue and leaderboard look healthy.
-Snowball submits relevant mentions, quote targets, and Following URLs back to
-the same queue; it never adds a parent/source score bonus.
+`--company-id` is the stable database and queue identity. `--company-name` is
+display text. `--query`/`--n` remain aliases for `--field`/`--limit`.
 
-If a durable run is interrupted after discovery has submitted messages, resume
-that same queue without creating a second set of source messages:
+The normal run refuses to consume an already-populated platform queue. This
+prevents a new discovery run from mixing with unfinished work.
+
+## Resume unfinished work
+
+Use the same company and platform arguments with `--resume` after an
+interruption:
 
 ```bash
 python -m x_influencer_discovery run \
+  --company-id company_marketing_eye \
   --company-name "Marketing Eye" \
   --company-domain marketingeye.com.au \
   --company-summary "Marketing strategy and marketing automation consultancy" \
   --field "Marketing" \
   --related-terms "marketing strategy,marketing automation" \
-  --limit 5 \
+  --limit 10 \
   --resume \
-  --output data/influencers/test_x_influencers.json
+  --output data/influencers/marketing_x_influencers.json
 ```
 
-A normal `run` now refuses a non-empty company queue and tells you to use
-`--resume`; it will not quietly consume unfinished work from a prior run.
+`Ctrl-C` and `SIGTERM` leave unacknowledged messages available for retry and
+release the worker lock. Do not run multiple X workers at the same time.
 
-Run discovery as one foreground command. `Ctrl-C` and `SIGTERM` stop it
-gracefully: Playwright closes, the local X-worker lock is released, and any
-received but unacknowledged message is left for SQS retry. The command exits
-with status `130` and logs the matching `--resume` instruction. Do not wrap it
-in a `while true` restart loop; that loop can immediately create a second
-worker while an operator is trying to stop or resume the first one.
+## Snowball from eligible candidates
 
-To refresh a JSON file from MongoDB's current company leaderboard without
-starting discovery or consuming queue work:
+Expand one hop from company candidates whose latest score is greater than 60.
+The command reads each seed's X Following page, places the followed accounts in
+the same structured queue envelope as `run`, and then uses the same fetch,
+classification, scoring, and persistence pipeline:
+
+```bash
+python -m x_influencer_discovery snowball \
+  --company-id company_marketing_eye \
+  --company-name "Marketing Eye" \
+  --company-domain marketingeye.com.au \
+  --company-summary "Marketing strategy and marketing automation consultancy" \
+  --related-terms "marketing strategy,marketing automation" \
+  --limit 10 \
+  --output data/influencers/marketing_snowball_x_influencers.json
+```
+
+Progress is saved beside the output as
+`marketing_snowball_x_influencers.snowball-progress.json`. If X returns a
+Following rate-limit or access shell, the command stops without retrying,
+leaves queued children available, and resumes the active seed with:
+
+```bash
+python -m x_influencer_discovery snowball \
+  --company-id company_marketing_eye \
+  --company-name "Marketing Eye" \
+  --company-domain marketingeye.com.au \
+  --company-summary "Marketing strategy and marketing automation consultancy" \
+  --related-terms "marketing strategy,marketing automation" \
+  --limit 10 \
+  --resume \
+  --output data/influencers/marketing_snowball_x_influencers.json
+```
+
+The checkpoint prevents already submitted Following accounts from being
+submitted again. A dedicated snowball is one-hop only; newly fetched children
+are not expanded recursively.
+
+## Export current results
+
+Export the fresh company leaderboard without running discovery and replace the
+matching company's Twitter Influencers list in the dashboard database. The
+source query filters out records whose `updated_at` is more than 30 days old
+before applying the score ordering and limit:
 
 ```bash
 python -m x_influencer_discovery export \
-  --company-name "Marketing Eye" \
-  --limit 5 \
-  --output data/influencers/test_x_influencers.json
+  --company-id marketingeye.com.au \
+  --company-domain marketingeye.com.au \
+  --platform x \
+  --limit 10 \
+  --output data/influencers/marketing_x_influencers.json
 ```
 
-## What the run reports
+`--company-id` selects the source leaderboard in
+`influencer_discovery.influencer_candidates`. `--company-domain` selects the
+destination dashboard document through its `company_domain_id`; a company
+name is not needed for export.
 
-The JSON output includes the current leaderboard plus operational metrics:
+The destination credentials are read from `DATABASE_HOST`, `DATABASE_NAME`,
+`DATABASE_USERNAME`, and `DATABASE_PASSWORD` in `.env`. The command replaces
+`dashboard_companydashboard.influencers.0.data.influencers`; it does not append
+to the old list. Use `--dry-run` to validate the mapped rows without updating
+MongoDB. Stale source records remain available for later refresh but are not
+exported. Test against a dev company before publishing.
 
-- `sources`: accepted URLs from X and public discovery.
-- `degraded_sources`: a failed X term, public lane/filter, or snowball pass.
-- `queue.submitted`: successful source-to-SQS sends. In a fresh discovery run,
-  it equals the sum of `sources.x_post` and `sources.public`.
-- `queue.received`: SQS delivery attempts. Under the fast-fail policy, a
-  technical message is immediately released for redrive after its first
-  delivery. The remaining queue fields report acknowledgements, technical
-  failures, remaining work, and DLQ depth.
-- `eligibility` and `leaderboard`: business outcomes and current-state writes.
-- `snowball`: submitted URLs and whether Following scrolling hit its safety
-  budget.
+## Migration
 
-Technical browser and timeline work has two X attempts in one SQS delivery,
-with one five-second delay. Any technical browser, parser, classifier,
-embedding, queue, or persistence failure is then immediately released for SQS
-redrive. With `SQS_MAX_RECEIVE_COUNT=1`, SQS moves it to the per-company DLQ
-without another X fetch. Successful business rejections are acknowledged and
-remove a stale current leaderboard record if one exists. A run keeps polling
-while queue depth is non-zero but messages are temporarily invisible or pending
-redrive.
+Migration preserves the old collections and queues. Run a dry run first, then
+validate counts, samples, collisions, and queue handoffs before retiring the
+old sources:
 
-If three consecutive first-delivery X profile/timeline retrievals fail in one
-received batch, those three follow the normal fast-fail/DLQ handling and the
-run stops before another receive. Before stopping, each later untouched
-received URL is sent back to the main queue, then its old delivery is
-acknowledged. This is an X-access circuit breaker, not a claim that an IP ban
-is certain. A successful X fetch resets the streak. If the safe handoff cannot
-complete, the batch continues instead of risking loss. Every run writes
-`logs/<company>-*-x-fetch-report.json`. It records a handle-only funnel:
-unique X/public discovery counts and overlap, fresh skips, business rejections,
-low-relevance and eligible scores, plus technical retry reasons. URLs deferred
-for a manual `--resume` are recorded as `deferred_for_manual_resume` retries.
-Its timestamps use `Australia/Sydney` time (GMT+10 AEST or GMT+11 AEDT).
+```bash
+python -m x_influencer_discovery migrate \
+  --company-id company_marketing_eye \
+  --company-name "Marketing Eye" \
+  --dry-run
+```
 
-Console logs are deliberately a concise run diary: each X/public keyword start
-and unique-handle result, one discovery/queue-submission summary, bounded batch
-start/end blocks, and each handle's fetch, classification, evaluation, score,
-persistence, rejection, or technical-release state. Classification and semantic
-matching remain batch operations even though their outcome is logged per handle.
-
-Durable discovery requires `EMBEDDING_ENABLED=true`, so every evaluated
-candidate uses the specified hybrid lexical-and-semantic relevance contract.
+Unfinished queue messages must be sent to the new platform queue before the old
+messages are acknowledged.
 
 ## Verify
 
-Run the regular offline suite:
-
 ```bash
 python -m pytest -q
-```
-
-With LocalStack running, exercise FIFO provisioning, visibility retry, and DLQ
-redrive:
-
-```bash
 RUN_LOCALSTACK_TESTS=1 python -m pytest -q -m localstack
 ```
 
-To permanently clear one company's main queue and DLQ, inspect it first with
-`python scripts/queue_status.py --company-name "Marketing Eye"`, then run:
-
-```bash
-python scripts/purge_company_queues.py --company-name "Marketing Eye" --yes
-```
-
-SQS purge is destructive and its approximate message counts can take up to 60
-seconds to update.
-
-For a live X smoke test, use a small term list and an authenticated
-`X_browser_session`, then inspect the output metrics. Confirm that the queue
-depth returns to zero (or that expected technical failures appear in the DLQ)
-and that Mongo contains only the company’s `<slug>_candidates` collection.
+The first command runs the offline suite. The second requires LocalStack and
+checks FIFO delivery, visibility release, and DLQ behavior.

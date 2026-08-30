@@ -4,7 +4,13 @@ import pytest
 
 from x_influencer_discovery.browser import _capture_response_after_render, _rendered_x_profile_surface, _response_problem
 from x_influencer_discovery.extractors import ProfileMarkupError, extract_x_profile_from_html
-from x_influencer_discovery.x_profile_posts import RecentPostMarkupError, _extract_posts_from_page
+from x_influencer_discovery.x_profile_posts import (
+    RecentPostMarkupError,
+    _collect_timeline_surface_diagnostics,
+    _extract_posts_from_page,
+    _format_timeline_markup_error,
+    _timeline_surface_state,
+)
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -189,3 +195,66 @@ def test_timeline_cards_without_status_links_are_a_retryable_markup_failure():
 
     with pytest.raises(RecentPostMarkupError, match="status"):
         __import__("asyncio").run(_extract_posts_from_page(Page(), "janedoe"))
+
+
+@pytest.mark.parametrize(
+    ("error_message", "surface", "expected"),
+    [
+        (
+            "timeline markup contains no tweet articles",
+            {"article_count": 0, "recognized_article_count": 0, "visible_markers": []},
+            "timeline_not_rendered",
+        ),
+        (
+            "timeline markup contains no tweet articles",
+            {"article_count": 0, "recognized_article_count": 0, "visible_markers": ["rate_limit"]},
+            "access_or_error_shell",
+        ),
+        (
+            "timeline markup contains no tweet articles",
+            {"article_count": 3, "recognized_article_count": 0, "visible_markers": []},
+            "unrecognized_markup",
+        ),
+        (
+            "timeline markup omits status links",
+            {"article_count": 3, "recognized_article_count": 3, "visible_markers": []},
+            "missing_status_links",
+        ),
+        (
+            "timeline markup omits timestamps for the profile's posts",
+            {"article_count": 3, "recognized_article_count": 3, "visible_markers": []},
+            "missing_timestamps",
+        ),
+    ],
+)
+def test_timeline_surface_diagnostics_classify_failure_state(error_message, surface, expected):
+    assert _timeline_surface_state(error_message, surface) == expected
+
+
+def test_timeline_surface_diagnostics_are_bounded_and_do_not_capture_post_content():
+    class Page:
+        async def evaluate(self, _script):
+            return {
+                "article_count": 0,
+                "legacy_tweet_count": 0,
+                "schema_article_count": 0,
+                "recognized_article_count": 0,
+                "status_link_count": 0,
+                "page_title": "Something went wrong",
+                "final_url": "https://x.com/janedoe",
+                "visible_markers": ["something_went_wrong"],
+                "private_post_text": "must not be logged",
+            }
+
+    diagnostics = __import__("asyncio").run(
+        _collect_timeline_surface_diagnostics(Page(), "timeline markup contains no tweet articles")
+    )
+    message = _format_timeline_markup_error(
+        RecentPostMarkupError("timeline markup contains no tweet articles"), diagnostics
+    )
+
+    assert diagnostics["surface_state"] == "access_or_error_shell"
+    assert "article_count=0" in message
+    assert "visible_markers=something_went_wrong" in message
+    assert "private_post_text" not in message
+    assert "must not be logged" not in message

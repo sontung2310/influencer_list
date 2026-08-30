@@ -49,7 +49,7 @@ def topic_relevance_score(
     relevance = hybrid_relevance(
         profile.bio or "", recent_posts or [], topic_terms or [query], semantic_similarity=embedding_similarity
     )
-    score = round(40 * relevance["hybrid_relevance"])
+    score = round(30 * relevance["hybrid_relevance"])
     evidence = []
     if profile.bio:
         evidence.append(f"Public X bio: {profile.bio[:220]}")
@@ -82,13 +82,13 @@ def score_candidate(
     )
     # This is run-local appearance frequency, not a discovery-source authority
     # bonus. It does not affect relevance or eligibility.
-    frequency = min(10, max(0, source_count) * 2)
+    frequency = min(5, max(0, source_count))
     if source_count:
         evidence.append(f"Appeared {source_count} time(s) during this run.")
-    fscore = follower_score(profile.followers.estimated, max_score=20)
+    fscore = follower_score(profile.followers.estimated, max_score=30)
     engagement_metrics = build_engagement_metrics(recent_posts or [], follower_estimate=profile.followers.estimated)
     recent = recent_activity_score(profile.recent_activity, max_score=15)
-    eng = engagement_score(engagement_metrics, max_score=15)
+    eng = engagement_score(engagement_metrics, max_score=20)
     total = topic_score + frequency + fscore + recent + eng
     return ScoredInfluencer(
         rank=0,

@@ -382,6 +382,8 @@ def enqueue_public_candidates(
     queue: Any,
     candidates: dict[str, Candidate],
     *,
+    company_id: str | None = None,
+    platform: str = "x",
     on_discovered: Callable[[str], None] | None = None,
 ) -> int:
     """Submit public profiles and retain each independent sighting for scoring."""
@@ -396,9 +398,15 @@ def enqueue_public_candidates(
         # so every remaining evidence item is an independent current-run
         # sighting, consistent with the X-post producer.
         sightings = max(1, len(candidate.evidence))
-        sent += int(queue.send(url))
+        try:
+            sent += int(queue.send(url, company_id=company_id, platform=platform, handle=candidate.handle))
+        except TypeError:
+            sent += int(queue.send(url))
         for _ in range(sightings - 1):
-            queue.send(url)
+            try:
+                queue.send(url, company_id=company_id, platform=platform, handle=candidate.handle)
+            except TypeError:
+                queue.send(url)
     return sent
 
 

@@ -92,6 +92,32 @@ def test_snowball_send_keeps_deduplication_but_does_not_add_frequency_score_inpu
     assert queue.appearance_count("https://x.com/chiefmartec") == 1
 
 
+def test_snowball_send_accepts_a_full_account_message_envelope():
+    sqs = FakeSQS()
+    queue = DurableProfileQueue(
+        sqs,
+        queue_url="https://sqs.local/profile.fifo",
+        company_id="acme",
+        platform="x",
+    )
+    account = QueueMessage.from_account(
+        company_id="acme",
+        platform="x",
+        account={
+            "account_id": "url:https://x.com/followed",
+            "handle": "followed",
+            "profile_url": "https://x.com/followed",
+        },
+    )
+
+    assert queue.send_snowball(account) is True
+    assert sqs.sent[0]["MessageBody"] == (
+        '{"company_id":"acme","platform":"x","account":'
+        '{"account_id":"url:https://x.com/followed","handle":"followed",'
+        '"profile_url":"https://x.com/followed"}}'
+    )
+
+
 def test_fifo_messages_use_independent_profile_groups_while_the_consumer_receives_batches():
     sqs = FakeSQS()
     queue = DurableProfileQueue(sqs, queue_url="https://sqs.local/profile.fifo", company_slug="marketing-eye")
@@ -248,3 +274,45 @@ def test_provisioning_creates_fifo_work_and_dead_letter_queues_with_redrive_poli
     assert sqs.created[0] == {"QueueName": "acme-profile-urls-dlq.fifo", "Attributes": {"FifoQueue": "true"}}
     assert sqs.created[1]["Attributes"]["FifoQueue"] == "true"
     assert '"maxReceiveCount": "1"' in sqs.created[1]["Attributes"]["RedrivePolicy"]
+
+
+def test_shared_platform_queue_body_and_identity_include_company_context():
+    sqs = FakeSQS()
+    queue = DurableProfileQueue(
+        sqs,
+        queue_url="https://sqs.local/x-profile-jobs.fifo",
+        company_id="company_a",
+        platform="x",
+    )
+
+    assert queue.send(
+        "https://x.com/chiefmartec",
+        account_id="123456789",
+        handle="chiefmartec",
+    ) is True
+    assert queue.send(
+        "https://x.com/chiefmartec",
+        company_id="company_b",
+        account_id="123456789",
+        handle="chiefmartec",
+    ) is True
+
+    assert sqs.sent[0]["MessageBody"] == (
+        '{"company_id":"company_a","platform":"x","account":'
+        '{"account_id":"123456789","handle":"chiefmartec",'
+        '"profile_url":"https://x.com/chiefmartec"}}'
+    )
+    assert sqs.sent[0]["MessageGroupId"] == sqs.sent[1]["MessageGroupId"]
+    assert sqs.sent[0]["MessageDeduplicationId"] != sqs.sent[1]["MessageDeduplicationId"]
+
+
+def test_platform_queue_uses_url_fallback_when_native_account_id_is_missing():
+    message = QueueMessage.from_url(
+        "https://www.tiktok.com/@creator",
+        company_id="company_a",
+        platform="tiktok",
+        handle="creator",
+    )
+
+    assert message.account_id == "url:https://www.tiktok.com/@creator"
+    assert QueueMessage.from_body(message.body()) == message

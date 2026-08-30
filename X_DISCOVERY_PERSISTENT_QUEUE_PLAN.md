@@ -391,19 +391,28 @@ post 4
 post 5
 ```
 
-Use exact whole-word/whole-phrase matching. Assign stable weights:
+Use normalized whole-word/whole-phrase matching. Keep stop words in the exact
+phrase shape, but exclude them from word weights and partial-match detection.
+Count each remaining normalized word in the number of distinct configured
+related terms that contain it, then assign a soft-saturating word weight:
 
 ```text
-multi-word phrase: weight 3
-single-word term:  weight 1
+word_weight = 2 * distinct_term_count / (distinct_term_count + 1)
+phrase_weight = average word weight in the phrase
 ```
 
-Calculate stable values from 0 to 1:
+For each bio or post, count a full term match as `1.0` and a partial
+multi-word match as `0.5`. A partial match must include a distinctive word
+that appears in only one configured term, so a shared generic word such as
+`marketing` does not create partial credit for every phrase. Count each term
+at most once per surface. Normalize each surface with a fixed five-point
+evidence budget:
 
 ```text
-bio_coverage     = matched term weight in bio / total term weight
-post_coverage    = average term coverage across five posts
-post_consistency = posts with at least one matched term / 5
+surface_score    = min(1, matched term weight / 5)
+bio_coverage     = surface score for the bio
+post_coverage    = average surface score across available posts (up to five)
+post_consistency = matching posts / available posts (up to five)
 
 lexical_overlap =
   45% * bio_coverage
@@ -440,11 +449,11 @@ The hybrid value is independently calculated, stable between 0 and 1, and can be
 Every eligible candidate receives an independent final score using:
 
 ```text
-topic relevance
-frequently appeared
-followers
-recent activity
-engagement
+topic relevance:    30 points
+followers:          30 points
+frequently appeared: 5 points
+engagement:         20 points
+recent activity:    15 points
 ```
 
 Frequently appeared replaces the current authority label. It is calculated in memory from how often a candidate appears during the current discovery run; it is not stored as evidence.

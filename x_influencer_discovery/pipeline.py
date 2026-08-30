@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import random
 import signal
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,23 +21,37 @@ from .evaluation import evaluate_candidate
 from .extractors import extract_x_profile_from_html
 from .llm import ArticleLinkFilter, ProfileClassifier
 from .local_classifier import LocalProfileClassifier
-from .models import XProfile
+from .models import AccountRef, XProfile
 from .storage import open_company_candidate_store, save_json
-from .queueing import DurableProfileQueue, ReceivedProfileMessage, normalize_profile_url
+from .queueing import DurableProfileQueue, QueueMessage, ReceivedProfileMessage, normalize_profile_url
+from .snowball import SnowballCheckpoint, progress_path_for_output
+from .platforms import (
+    account_ref,
+    get_platform_adapter,
+    normalize_profile_url as normalize_platform_profile_url,
+    validate_platform,
+)
 from .worker_lock import ExclusiveLocalXWorkerLock
 from .x_post_search import XPostSearcher, enqueue_x_search_results
-from .x_profile_posts import RecentPostMarkupError, XRecentPostFetcher, recent_activity_from_posts
+from .x_profile_posts import (
+    RecentPostMarkupError,
+    XAccessShellRecoveryRequired,
+    XFollowingRateLimitError,
+    XRecentPostFetcher,
+    recent_activity_from_posts,
+)
 
 logger = logging.getLogger(__name__)
 SYDNEY_TIMEZONE = ZoneInfo("Australia/Sydney")
 
 # An authenticated X web session can begin returning a blank HTTP-200 shell
-# after sustained profile/timeline requests. One short retry handles ordinary
-# hydration. Failed work then redrives immediately to the DLQ rather than
-# monopolising the one X worker with a long per-profile cooldown.
+# after sustained profile/timeline requests. Ordinary hydration keeps its
+# short retry; an identified access/error shell gets one batch-context reset
+# and cooldown before the same handle is attempted again.
 _TRANSIENT_X_FETCH_ATTEMPTS = 2
 _TRANSIENT_X_RETRY_DELAYS_SECONDS = (5.0,)
 _RETRYABLE_PROFILE_FETCH_STATUSES = {"profile_identity_mismatch", "fetch_timeout", "fetch_failed"}
+_X_ACCESS_SHELL_COOLDOWN_SECONDS = 300.0
 
 
 class GracefulShutdownRequested(RuntimeError):
@@ -73,8 +89,18 @@ class FetchedProfile:
 class XFetchOutcomeReport:
     """Keep a compact, per-run operational funnel outside MongoDB."""
 
-    def __init__(self, company_name: str, log_dir: Path, *, refresh_after_hours: int = 24):
+    def __init__(
+        self,
+        company_name: str,
+        log_dir: Path,
+        *,
+        company_id: str | None = None,
+        platform: str = "x",
+        refresh_after_hours: int = 24,
+    ):
         self.company_name = company_name
+        self.company_id = company_id
+        self.platform = platform
         self.log_dir = log_dir
         self.refresh_after_hours = refresh_after_hours
         self.run_id = uuid.uuid4().hex[:12]
@@ -85,6 +111,7 @@ class XFetchOutcomeReport:
         self._low_scores: dict[str, float] = {}
         self._eligible: dict[str, tuple[int, float]] = {}
         self._retries: dict[tuple[str, str], None] = {}
+        self.timeout_count = 0
         self.last_batch_tripped_x_access_circuit_breaker = False
 
     @staticmethod
@@ -155,7 +182,9 @@ class XFetchOutcomeReport:
         save_json(
             {
                 "status": status,
+                "company_id": self.company_id,
                 "company": self.company_name,
+                "platform": self.platform,
                 "started_at": self.started_at.isoformat(),
                 "ended_at": ended_at.isoformat(),
                 "discovery": discovery,
@@ -241,11 +270,14 @@ class RunMetrics:
         self.snowball["submitted"] += sent
         self.snowball["following_incomplete"] += int(incomplete_following)
 
-    def report(self, *, queue_depth: int, dead_letter_depth: int = 0) -> dict[str, Any]:
+    def report(self, *, queue_depth: int, dead_letter_depth: int = 0, timeouts: int = 0) -> dict[str, Any]:
+        queue = {**self.queue, "remaining_depth": queue_depth, "dead_letter_depth": dead_letter_depth}
+        if timeouts:
+            queue["timeouts"] = timeouts
         return {
             "sources": dict(self.sources),
             "degraded_sources": sorted(self.degraded_sources),
-            "queue": {**self.queue, "remaining_depth": queue_depth, "dead_letter_depth": dead_letter_depth},
+            "queue": queue,
             "processing": dict(self.processing),
             "eligibility": dict(self.eligibility),
             "leaderboard": dict(self.leaderboard),
@@ -267,11 +299,15 @@ class _FreshProfileSubmissionQueue:
         candidate_store: Any,
         *,
         refresh_after_hours: int,
+        company_id: str | None = None,
+        platform: str = "x",
         outcome_report: XFetchOutcomeReport | None = None,
     ):
         self._queue = queue
         self._candidate_store = candidate_store
         self._refresh_after_hours = refresh_after_hours
+        self._company_id = company_id
+        self._platform = validate_platform(platform)
         self._checked_urls: set[str] = set()
         self._fresh_urls: set[str] = set()
         self._outcome_report = outcome_report
@@ -279,16 +315,49 @@ class _FreshProfileSubmissionQueue:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._queue, name)
 
-    def send(self, value: str) -> bool:
+    def send(self, value: str, **context: Any) -> bool:
         """Submit an X or public-discovery URL unless its record is fresh."""
-        return self._submit(value, snowball=False)
+        return self._submit(value, snowball=False, **context)
 
-    def send_snowball(self, value: str) -> bool:
+    def send_snowball(self, value: str, **context: Any) -> bool:
         """Apply the same policy to relationship-discovery URLs."""
-        return self._submit(value, snowball=True)
+        return self._submit(value, snowball=True, **context)
 
-    def _submit(self, value: str, *, snowball: bool) -> bool:
-        profile_url = normalize_profile_url(value)
+    def send_account(self, account: AccountRef | dict[str, Any], **context: Any) -> bool:
+        """Submit an account using the full platform-aware queue envelope."""
+
+        values = account.to_dict() if isinstance(account, AccountRef) else dict(account)
+        platform = validate_platform(context.get("platform", self._platform))
+        company_id = context.get("company_id", self._company_id)
+        if not company_id:
+            raise ValueError("company_id is required for structured snowball queue messages")
+        message = QueueMessage.from_account(
+            company_id=str(company_id),
+            platform=platform,
+            account=values,
+        )
+        return self._submit_message(message, snowball=True)
+
+    def _submit(self, value: str, *, snowball: bool, **context: Any) -> bool:
+        platform = context.get("platform", self._platform)
+        profile_url = normalize_platform_profile_url(value, platform)
+        message = QueueMessage.from_url(
+            profile_url,
+            company_id=context.get("company_id", self._company_id),
+            platform=platform,
+            account_id=context.get("account_id"),
+            handle=context.get("handle"),
+        )
+        return self._submit_message(message, snowball=snowball, structured=False)
+
+    def _submit_message(
+        self,
+        message: QueueMessage,
+        *,
+        snowball: bool,
+        structured: bool = True,
+    ) -> bool:
+        profile_url = message.profile_url
         if profile_url in self._fresh_urls:
             return False
         if profile_url not in self._checked_urls:
@@ -296,10 +365,20 @@ class _FreshProfileSubmissionQueue:
             is_fresh = getattr(self._candidate_store, "is_fresh", None)
             if callable(is_fresh):
                 try:
-                    fresh_candidate = bool(is_fresh(
-                        profile_url,
-                        refresh_after_hours=self._refresh_after_hours,
-                    ))
+                    try:
+                        fresh_candidate = bool(is_fresh(
+                            profile_url,
+                            company_id=message.company_id,
+                            platform=message.platform,
+                            refresh_after_hours=self._refresh_after_hours,
+                        ))
+                    except TypeError:
+                        # Existing fixture stores still expose the old URL-only
+                        # freshness method during the migration window.
+                        fresh_candidate = bool(is_fresh(
+                            profile_url,
+                            refresh_after_hours=self._refresh_after_hours,
+                        ))
                 except Exception as exc:
                     # A transient Mongo lookup failure must not discard newly
                     # discovered work. Send normally and surface the problem.
@@ -315,7 +394,168 @@ class _FreshProfileSubmissionQueue:
                             self._outcome_report.record_fresh_skip(profile_url)
                         return False
         send = self._queue.send_snowball if snowball else self._queue.send
-        return bool(send(profile_url))
+        if structured:
+            try:
+                return bool(send(message))
+            except TypeError:
+                # Compatibility for legacy test/caller queue doubles. The
+                # real DurableProfileQueue accepts QueueMessage and always
+                # serializes the structured envelope.
+                try:
+                    return bool(send(
+                        profile_url,
+                        company_id=message.company_id,
+                        platform=message.platform,
+                        account_id=message.account_id,
+                        handle=message.handle,
+                    ))
+                except TypeError:
+                    return bool(send(profile_url))
+        try:
+            return bool(send(
+                profile_url,
+                company_id=message.company_id,
+                platform=message.platform,
+                account_id=message.account_id,
+                handle=message.handle,
+            ))
+        except TypeError:
+            return bool(send(profile_url))
+
+
+def _submit_snowball_account(
+    queue: Any,
+    account: AccountRef,
+    *,
+    company_id: str,
+    platform: str,
+) -> bool:
+    """Submit one Following account through the structured queue contract."""
+
+    send_account = getattr(queue, "send_account", None)
+    if callable(send_account):
+        return bool(send_account(account, company_id=company_id, platform=platform))
+
+    # Compatibility for injected legacy queue doubles. Production queues and
+    # _FreshProfileSubmissionQueue always take the AccountRef path above.
+    send = getattr(queue, "send_snowball", None) or getattr(queue, "send")
+    try:
+        return bool(send(
+            account.profile_url,
+            company_id=company_id,
+            platform=platform,
+            account_id=account.account_id,
+            handle=account.handle,
+        ))
+    except TypeError:
+        return bool(send(account.profile_url))
+
+
+def _safe_x_following_diagnostics(diagnostics: dict[str, Any]) -> str:
+    """Format only bounded Following-shell fields for operational logs."""
+
+    markers = diagnostics.get("visible_markers") or []
+    title = " ".join(str(diagnostics.get("page_title") or "").split())[:120]
+    final_url = " ".join(str(diagnostics.get("final_url") or "").split())[:240]
+    return (
+        f"markers={','.join(str(marker) for marker in markers) or 'none'}, "
+        f"user_cell_count={int(diagnostics.get('user_cell_count') or 0)}, "
+        f"page_title={title!r}, final_url={final_url!r}"
+    )
+
+
+def _store_upsert(
+    candidate_store: Any,
+    profile: XProfile,
+    recent_posts: list[dict[str, Any]],
+    *,
+    company_id: str,
+    company_name: str,
+    platform: str = "x",
+    final_score: int,
+    account_id: str | None = None,
+    evaluation: dict[str, Any] | None = None,
+) -> str:
+    """Call the shared store while tolerating legacy fixture-store methods."""
+
+    try:
+        return candidate_store.upsert(
+            profile,
+            recent_posts,
+            company_id=company_id,
+            company_name=company_name,
+            platform=platform,
+            final_score=final_score,
+            evaluation=evaluation,
+            account={
+                "account_id": account_id or profile.account_id,
+                "handle": profile.handle,
+                "profile_url": profile.profile_url,
+            },
+        )
+    except TypeError as exc:
+        if "unexpected keyword" not in str(exc) and "required keyword-only" not in str(exc):
+            raise
+        return candidate_store.upsert(profile, recent_posts, final_score=final_score)
+
+
+def _store_delete(
+    candidate_store: Any,
+    profile_url: str,
+    *,
+    company_id: str | None = None,
+    platform: str,
+) -> bool:
+    try:
+        return bool(candidate_store.delete(
+            profile_url,
+            company_id=company_id,
+            platform=platform,
+        ))
+    except TypeError as exc:
+        if "unexpected keyword" not in str(exc) and "required keyword-only" not in str(exc):
+            raise
+        return bool(candidate_store.delete(profile_url))
+
+
+def _store_leaderboard(
+    candidate_store: Any,
+    *,
+    company_id: str,
+    platform: str,
+    limit: int,
+    max_age_days: int | None = 30,
+) -> list[dict[str, Any]]:
+    try:
+        return candidate_store.leaderboard(
+            company_id=company_id,
+            platform=platform,
+            limit=limit,
+            max_age_days=max_age_days,
+        )
+    except TypeError as exc:
+        if "unexpected keyword" not in str(exc) and "required keyword-only" not in str(exc):
+            raise
+        return candidate_store.leaderboard(limit=limit)
+
+
+def _queue_appearance_count(
+    queue: Any,
+    message: ReceivedProfileMessage,
+    *,
+    company_id: str | None,
+    platform: str,
+) -> int:
+    appearance_count = getattr(queue, "appearance_count")
+    try:
+        return int(appearance_count(
+            message.profile_url,
+            company_id=company_id,
+            platform=platform,
+            account_id=message.account_id,
+        ))
+    except TypeError:
+        return int(appearance_count(message.profile_url))
 
 
 def _log_candidate_decision(profile: XProfile, result: Any) -> None:
@@ -381,19 +621,67 @@ class SequentialProfileWorker:
     """
 
     def __init__(self, settings: Settings):
-        # Profile metadata is deliberately read without the authenticated
-        # session. This is how ver1 obtained the public profile surface and it
-        # lets X return a meaningful 404 for a removed account instead of
-        # masking it as an empty authenticated ``Profile / X`` shell. Recent
-        # post activity still uses the one authenticated, sequential session
-        # below.
+        # Use the authenticated session for both profile metadata and recent
+        # post activity. X can reject the anonymous profile request even when
+        # the same profile is available in a normal authenticated browser.
         self.settings = settings
         self.profile_fetcher = PlaywrightFetcher(
-            headless=settings.headless, x_session=None, timeout_ms=12_000
+            headless=settings.headless, x_session=settings.x_session, timeout_ms=12_000
         )
         self.post_fetcher = XRecentPostFetcher(
-            settings.headless, settings.x_session, timeout_ms=12_000
+            settings.headless,
+            settings.x_session,
+            timeout_ms=12_000,
+            scroll_delay_min_seconds=settings.x_scroll_delay_min_seconds,
+            scroll_delay_max_seconds=settings.x_scroll_delay_max_seconds,
         )
+        self._last_fetched_handle: str | None = None
+
+    @asynccontextmanager
+    async def batch_context(self):
+        """Keep one authenticated X browser context for one queue batch."""
+        self._last_fetched_handle = None
+        try:
+            batch_context = getattr(self.post_fetcher, "batch_context", None)
+            if callable(batch_context):
+                async with batch_context():
+                    yield
+            else:
+                # Preserve compatibility with the small fake post fetchers used by
+                # tests and by callers that inject their own worker dependency.
+                yield
+        finally:
+            self._last_fetched_handle = None
+
+    async def wait_before_handle(self, profile_url: str) -> None:
+        """Pace different X handles outside the per-profile timeout."""
+        handle = profile_url.rsplit("/", 1)[-1].casefold()
+        previous_handle = self._last_fetched_handle
+        self._last_fetched_handle = handle
+        if previous_handle is None or previous_handle == handle:
+            return
+        minimum = max(0.0, float(getattr(self.settings, "x_handle_delay_min_seconds", 3.0)))
+        maximum = max(
+            minimum,
+            float(getattr(self.settings, "x_handle_delay_max_seconds", 6.0)),
+        )
+        delay = random.uniform(minimum, maximum)
+        logger.info("X handle pacing: waiting %.2fs before @%s", delay, handle)
+        await asyncio.sleep(delay)
+
+    async def close_batch_context(self) -> None:
+        close_context = getattr(self.post_fetcher, "close_batch_context", None)
+        if callable(close_context):
+            result = close_context()
+            if inspect.isawaitable(result):
+                await result
+
+    async def open_batch_context(self) -> None:
+        open_context = getattr(self.post_fetcher, "open_batch_context", None)
+        if callable(open_context):
+            result = open_context()
+            if inspect.isawaitable(result):
+                await result
 
     async def fetch(self, profile_url: str) -> FetchedProfile:
         requested_handle = profile_url.rsplit("/", 1)[-1]
@@ -444,6 +732,8 @@ class SequentialProfileWorker:
                     "handle=@%s state=timeline_fetch_failed attempt=%d/%d reason=%s",
                     profile.handle, attempt, _TRANSIENT_X_FETCH_ATTEMPTS, exc,
                 )
+                if isinstance(exc, XAccessShellRecoveryRequired):
+                    raise
                 if attempt == _TRANSIENT_X_FETCH_ATTEMPTS:
                     break
                 await self._retry_delay("timeline", profile.profile_url, attempt, str(exc))
@@ -470,21 +760,26 @@ class SequentialProfileWorker:
     async def _retry_delay(self, stage: str, profile_url: str, attempt: int, reason: str) -> None:
         """Retry one known transient X surface with a new browser context.
 
-        The fast-fail policy permits only this one short, local retry. If it
-        also fails, the same SQS delivery is released immediately for DLQ
-        redrive; no later delivery performs another X fetch for that URL.
+        A local retry delay is configurable and defaults to zero. If the
+        bounded local attempt also fails, the SQS delivery is released
+        immediately for redrive; no queue-wide cooldown is introduced.
         """
+        delay_index = min(attempt - 1, len(_TRANSIENT_X_RETRY_DELAYS_SECONDS) - 1)
+        delay_seconds = float(getattr(
+            self.settings,
+            "x_local_retry_delay_seconds",
+            _TRANSIENT_X_RETRY_DELAYS_SECONDS[delay_index],
+        ))
         logger.info(
             "handle=@%s state=%s_retry_scheduled attempt=%d/%d delay_seconds=%s reason=%s",
             profile_url.rsplit("/", 1)[-1],
             "fetch" if stage == "profile" else "timeline_fetch",
             attempt + 1,
             _TRANSIENT_X_FETCH_ATTEMPTS,
-            _TRANSIENT_X_RETRY_DELAYS_SECONDS[min(attempt - 1, len(_TRANSIENT_X_RETRY_DELAYS_SECONDS) - 1)],
+            delay_seconds,
             reason,
         )
-        delay_index = min(attempt - 1, len(_TRANSIENT_X_RETRY_DELAYS_SECONDS) - 1)
-        await asyncio.sleep(_TRANSIENT_X_RETRY_DELAYS_SECONDS[delay_index])
+        await asyncio.sleep(delay_seconds)
 
     async def fetch_relationships(
         self,
@@ -497,6 +792,9 @@ class SequentialProfileWorker:
             related_terms,
             following_max_scrolls,
         )
+
+    async def fetch_following(self, handle: str, following_max_scrolls: int) -> Any:
+        return await self.post_fetcher.fetch_following(handle, following_max_scrolls)
 
 
 class _BatchVisibilityHeartbeat:
@@ -555,6 +853,54 @@ async def _fetch_profile(worker: Any, message: ReceivedProfileMessage) -> Fetche
     return await worker.fetch(message.profile_url)
 
 
+async def _fetch_profile_with_access_shell_recovery(
+    worker: Any,
+    message: ReceivedProfileMessage,
+    settings: Settings,
+) -> FetchedProfile:
+    """Retry one access-shell failure after a context cooldown.
+
+    The cooldown intentionally lives outside the per-profile ``wait_for`` so
+    the normal 30-second account timeout still applies to each actual fetch.
+    """
+    timeout_seconds = max(1, int(getattr(settings, "account_attempt_timeout_seconds", 30)))
+    try:
+        return await asyncio.wait_for(_fetch_profile(worker, message), timeout=timeout_seconds)
+    except XAccessShellRecoveryRequired as first_error:
+        close_context = getattr(worker, "close_batch_context", None)
+        open_context = getattr(worker, "open_batch_context", None)
+        if not callable(close_context) or not callable(open_context):
+            raise
+
+        handle = message.profile_url.rsplit("/", 1)[-1]
+        logger.warning(
+            "====== Get rate limiting, cooling for 5 minutes then try again ====== handle=@%s",
+            handle,
+        )
+        logger.warning(
+            "handle=@%s state=access_shell_recovery_scheduled attempt=2/2 delay_seconds=%s reason=%s",
+            handle,
+            _X_ACCESS_SHELL_COOLDOWN_SECONDS,
+            first_error,
+        )
+        result = close_context()
+        if inspect.isawaitable(result):
+            await result
+        await asyncio.sleep(_X_ACCESS_SHELL_COOLDOWN_SECONDS)
+        result = open_context()
+        if inspect.isawaitable(result):
+            await result
+        logger.info("handle=@%s state=access_shell_recovery_started attempt=2/2", handle)
+        try:
+            return await asyncio.wait_for(_fetch_profile(worker, message), timeout=timeout_seconds)
+        except XAccessShellRecoveryRequired as second_error:
+            return FetchedProfile(
+                None,
+                [],
+                technical_error=f"recent_posts_failed: {second_error}",
+            )
+
+
 async def consume_profile_batch(
     queue: Any,
     worker: Any,
@@ -564,6 +910,8 @@ async def consume_profile_batch(
     *,
     related_terms: list[str],
     company_name: str,
+    company_id: str | None = None,
+    platform: str = "x",
     company_domain: str | None,
     settings: Settings,
     handled_profile_urls: set[str] | None = None,
@@ -577,21 +925,44 @@ async def consume_profile_batch(
     heartbeat = _BatchVisibilityHeartbeat(queue, messages)
     await heartbeat.start()
     try:
-        stats = await _consume_received_profile_batch(
-            queue,
-            worker,
-            classifier,
-            embedding_matcher,
-            candidate_store,
-            messages=messages,
-            heartbeat=heartbeat,
-            related_terms=related_terms,
-            company_name=company_name,
-            company_domain=company_domain,
-            settings=settings,
-            handled_profile_urls=handled_profile_urls if handled_profile_urls is not None else set(),
-            outcome_report=outcome_report,
-        )
+        batch_context = getattr(worker, "batch_context", None)
+        if messages and callable(batch_context):
+            async with batch_context():
+                stats = await _consume_received_profile_batch(
+                    queue,
+                    worker,
+                    classifier,
+                    embedding_matcher,
+                    candidate_store,
+                    messages=messages,
+                    heartbeat=heartbeat,
+                    related_terms=related_terms,
+                    company_name=company_name,
+                    company_id=company_id,
+                    platform=platform,
+                    company_domain=company_domain,
+                    settings=settings,
+                    handled_profile_urls=handled_profile_urls if handled_profile_urls is not None else set(),
+                    outcome_report=outcome_report,
+                )
+        else:
+            stats = await _consume_received_profile_batch(
+                queue,
+                worker,
+                classifier,
+                embedding_matcher,
+                candidate_store,
+                messages=messages,
+                heartbeat=heartbeat,
+                related_terms=related_terms,
+                company_name=company_name,
+                company_id=company_id,
+                platform=platform,
+                company_domain=company_domain,
+                settings=settings,
+                handled_profile_urls=handled_profile_urls if handled_profile_urls is not None else set(),
+                outcome_report=outcome_report,
+            )
         if messages:
             _log_batch_summary(batch_number, stats, {})
         return stats
@@ -610,6 +981,8 @@ async def _consume_received_profile_batch(
     heartbeat: _BatchVisibilityHeartbeat,
     related_terms: list[str],
     company_name: str,
+    company_id: str | None,
+    platform: str,
     company_domain: str | None,
     settings: Settings,
     handled_profile_urls: set[str],
@@ -619,15 +992,19 @@ async def _consume_received_profile_batch(
         "received": len(messages), "fetched": 0, "retried": 0,
         "eligible": 0, "ineligible": 0, "inserted": 0, "updated": 0, "deleted": 0,
     }
+    timeout_count = 0
     rejection_reasons: dict[str, int] = {}
     all_messages_are_first_delivery_x_work = bool(messages) and all(
-        message.profile_url and not message.parse_error and message.receive_count == 1
+        message.profile_url
+        and not message.parse_error
+        and message.platform == "x"
+        and message.receive_count == 1
         for message in messages
     )
     consecutive_x_fetch_failures = 0
     circuit_breaker_tripped = False
     circuit_breaker_deferral_failed = False
-    deferred_profile_urls: set[str] = set()
+    deferred_job_ids: set[str] = set()
 
     async def release_for_fast_fail(
         deliveries: list[ReceivedProfileMessage], *, profile_url: str | None, stage: str, reason: str,
@@ -715,7 +1092,8 @@ async def _consume_received_profile_batch(
             )
             stats["retried"] += 1
             continue
-        delivery_groups.setdefault(message.profile_url, []).append(message)
+        job_id = message.job_identity or f"{message.company_id or company_id or ''}:{message.platform}:{message.profile_url}"
+        delivery_groups.setdefault(job_id, []).append(message)
 
     delivery_items = list(delivery_groups.items())
 
@@ -731,21 +1109,23 @@ async def _consume_received_profile_batch(
         consecutive_x_fetch_failures += 1
         if consecutive_x_fetch_failures < settings.x_access_failure_streak_limit:
             return False
-        for deferred_url, deferred_deliveries in delivery_items[index + 1:]:
-            if deferred_url in deferred_profile_urls:
+        for deferred_job_id, deferred_deliveries in delivery_items[index + 1:]:
+            if deferred_job_id in deferred_job_ids:
                 continue
-            if not await defer_for_manual_resume(deferred_deliveries, profile_url=deferred_url):
+            deferred_url = deferred_deliveries[0].profile_url
+            if not deferred_url or not await defer_for_manual_resume(deferred_deliveries, profile_url=deferred_url):
                 circuit_breaker_deferral_failed = True
                 return False
-            deferred_profile_urls.add(deferred_url)
+            deferred_job_ids.add(deferred_job_id)
         circuit_breaker_tripped = True
         return True
 
     fetched: list[tuple[list[ReceivedProfileMessage], FetchedProfile]] = []
-    for index, (profile_url, deliveries) in enumerate(delivery_items):
-        if profile_url in deferred_profile_urls:
+    for index, (job_id, deliveries) in enumerate(delivery_items):
+        profile_url = deliveries[0].profile_url
+        if job_id in deferred_job_ids:
             continue
-        if profile_url in handled_profile_urls:
+        if job_id in handled_profile_urls or profile_url in handled_profile_urls:
             consecutive_x_fetch_failures = 0
             try:
                 for delivery in deliveries:
@@ -760,9 +1140,18 @@ async def _consume_received_profile_batch(
             continue
         message = deliveries[0]
         try:
-            outcome = await _fetch_profile(worker, message)
+            wait_before_handle = getattr(worker, "wait_before_handle", None)
+            if callable(wait_before_handle):
+                result = wait_before_handle(profile_url)
+                if inspect.isawaitable(result):
+                    await result
+            outcome = await _fetch_profile_with_access_shell_recovery(worker, message, settings)
         except Exception as exc:
             logger.warning("profile fetch fast-fail for %s: %s", profile_url, exc)
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                timeout_count += 1
+                if outcome_report is not None:
+                    outcome_report.timeout_count += 1
             released = await release_for_fast_fail(deliveries, profile_url=profile_url, stage="fetch", reason=str(exc))
             stats["retried"] += len(deliveries)
             if released:
@@ -781,6 +1170,10 @@ async def _consume_received_profile_batch(
                 stage="fetch",
                 reason=outcome.technical_error or "profile_missing",
             )
+            if "timeout" in (outcome.technical_error or "").casefold():
+                timeout_count += 1
+                if outcome_report is not None:
+                    outcome_report.timeout_count += 1
             stats["retried"] += len(deliveries)
             if released:
                 if await maybe_trip_x_access_circuit_breaker(index):
@@ -900,13 +1293,35 @@ async def _consume_received_profile_batch(
                 company_domain=company_domain,
                 account_label=labels[profile.handle.lower()],
                 semantic_similarity=semantic.get(profile.handle.lower()),
-                appearance_count=queue.appearance_count(message.profile_url),
+                appearance_count=_queue_appearance_count(
+                    queue,
+                    message,
+                    company_id=message.company_id or company_id,
+                    platform=message.platform or platform,
+                ),
             )
             _log_candidate_decision(profile, result)
+            stop_after_current = False
             if result.eligible:
                 assert result.score is not None
-                operation = candidate_store.upsert(
-                    profile, outcome.recent_posts, final_score=result.score.score_breakdown.total
+                profile = replace(
+                    profile,
+                    platform=message.platform or platform,
+                    account_id=message.account_id or profile.account_id,
+                )
+                operation = _store_upsert(
+                    candidate_store,
+                    profile,
+                    outcome.recent_posts,
+                    company_id=message.company_id or company_id or "",
+                    company_name=company_name,
+                    platform=message.platform or platform,
+                    account_id=message.account_id,
+                    final_score=result.score.score_breakdown.total,
+                    evaluation={
+                        "status": "eligible",
+                        "score_breakdown": result.score.score_breakdown.__dict__,
+                    },
                 )
                 stats["eligible"] += 1
                 stats[operation] += 1
@@ -923,29 +1338,71 @@ async def _consume_received_profile_batch(
                     and result.relevance["hybrid_relevance"] >= settings.good_hybrid_relevance_threshold
                 ):
                     try:
-                        relationships = await worker.fetch_relationships(
-                            profile.handle,
-                            related_terms,
-                            settings.following_max_scrolls,
+                        relationships = await asyncio.wait_for(
+                            worker.fetch_relationships(
+                                profile.handle,
+                                related_terms,
+                                settings.following_max_scrolls,
+                            ),
+                            timeout=max(1, int(getattr(settings, "account_attempt_timeout_seconds", 30))),
                         )
                         source_url = normalize_profile_url(profile.profile_url)
                         sent = 0
-                        send_snowball = getattr(queue, "send_snowball", queue.send)
                         for relationship_url in relationships.profile_urls:
                             normalized_url = normalize_profile_url(relationship_url)
                             if normalized_url != source_url:
-                                sent += int(send_snowball(normalized_url))
+                                relationship_account = account_ref(
+                                    message.platform or platform,
+                                    profile_url=normalized_url,
+                                )
+                                sent += int(_submit_snowball_account(
+                                    queue,
+                                    relationship_account,
+                                    company_id=message.company_id or company_id or "",
+                                    platform=message.platform or platform,
+                                ))
                         stats["snowball_submitted"] = stats.get("snowball_submitted", 0) + sent
                         stats["following_incomplete"] = stats.get("following_incomplete", 0) + int(
                             relationships.following_incomplete
+                        )
+                    except XFollowingRateLimitError as exc:
+                        sent = 0
+                        for relationship_url in exc.partial_profile_urls:
+                            relationship_account = account_ref(
+                                message.platform or platform,
+                                profile_url=relationship_url,
+                            )
+                            sent += int(_submit_snowball_account(
+                                queue,
+                                relationship_account,
+                                company_id=message.company_id or company_id or "",
+                                platform=message.platform or platform,
+                            ))
+                        stats["snowball_submitted"] = stats.get("snowball_submitted", 0) + sent
+                        stats["snowball_rate_limited"] = 1
+                        stop_after_current = True
+                        logger.warning(
+                            "snowball state=rate_limit_detected handle=@%s partial_submitted=%d diagnostics=%s",
+                            profile.handle,
+                            sent,
+                            _safe_x_following_diagnostics(exc.diagnostics),
                         )
                     except Exception as exc:
                         # Expansion is opt-in best-effort work. Its failure must
                         # not redrive an already persisted parent candidate.
                         logger.warning("snowball expansion failed for %s: %s", message.profile_url, exc)
+                        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                            timeout_count += 1
+                            if outcome_report is not None:
+                                outcome_report.timeout_count += 1
                         stats["snowball_failed"] = stats.get("snowball_failed", 0) + 1
             else:
-                candidate_store.delete(message.profile_url)
+                _store_delete(
+                    candidate_store,
+                    message.profile_url,
+                    company_id=message.company_id or company_id or "",
+                    platform=message.platform or platform,
+                )
                 stats["ineligible"] += 1
                 reason = result.reason or "unknown"
                 rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
@@ -957,11 +1414,13 @@ async def _consume_received_profile_batch(
                         )
                     else:
                         outcome_report.record_rejection(profile.profile_url, reason)
-            handled_profile_urls.add(message.profile_url)
+            handled_profile_urls.add(job_id)
             for delivery in deliveries:
                 queue.acknowledge(delivery)
                 heartbeat.release(delivery)
                 stats["deleted"] += 1
+            if stop_after_current:
+                break
         except Exception as exc:
             logger.warning("candidate fast-fail profile_url=%s stage=evaluate_or_persist reason=%s", message.profile_url, exc)
             await release_for_fast_fail(
@@ -1014,6 +1473,8 @@ async def produce_x_discovery(
     searcher: Any,
     related_terms: list[str],
     *,
+    company_id: str | None = None,
+    platform: str = "x",
     language: str,
     authors_per_query: int,
     max_scrolls_per_query: int,
@@ -1035,6 +1496,8 @@ async def produce_x_discovery(
             queue,
             lanes,
             related_terms,
+            company_id=company_id,
+            platform=platform,
             on_discovered=(
                 (lambda profile_url: outcome_report.record_discovered("x_post", profile_url))
                 if outcome_report is not None else None
@@ -1050,6 +1513,8 @@ async def produce_public_discovery(
     fetcher: Any,
     related_terms: list[str],
     *,
+    company_id: str | None = None,
+    platform: str = "x",
     candidates_per_article: int,
     article_filter: Any | None,
     outcome_report: XFetchOutcomeReport | None = None,
@@ -1073,6 +1538,8 @@ async def produce_public_discovery(
         return enqueue_public_candidates(
             queue,
             candidates,
+            company_id=company_id,
+            platform=platform,
             on_discovered=(
                 (lambda profile_url: outcome_report.record_discovered("public_search", profile_url))
                 if outcome_report is not None else None
@@ -1089,7 +1556,9 @@ async def _run_durable_with_store(
     settings: Settings,
     *,
     company_name: str,
-    company_domain: str,
+    company_id: str | None = None,
+    platform: str = "x",
+    company_domain: str | None = None,
     related_terms: list[str],
     candidate_store: Any,
     queue: Any,
@@ -1102,12 +1571,14 @@ async def _run_durable_with_store(
     produce_discovery: bool = True,
     outcome_report: XFetchOutcomeReport | None = None,
 ) -> dict[str, Any]:
+    company_id = company_id or DurableProfileQueue.company_slug(company_name)
+    platform = validate_platform(platform)
     metrics = RunMetrics()
     if produce_discovery:
         pending_depth = queue.depth()
         if pending_depth > 0:
             raise PendingQueueWorkError(
-                f"company queue has {pending_depth} unfinished message(s); run the same command with --resume first"
+                f"{platform} queue has {pending_depth} unfinished message(s); run the same command with --resume first"
             )
     begin_run = getattr(queue, "begin_run", None)
     if callable(begin_run):
@@ -1118,6 +1589,8 @@ async def _run_durable_with_store(
         queue,
         candidate_store,
         refresh_after_hours=settings.profile_refresh_after_hours,
+        company_id=company_id,
+        platform=platform,
         outcome_report=outcome_report,
     )
     if produce_discovery:
@@ -1125,6 +1598,8 @@ async def _run_durable_with_store(
             submission_queue,
             x_searcher or XPostSearcher(settings.headless, settings.x_session),
             related_terms,
+            company_id=company_id,
+            platform=platform,
             language="en",
             authors_per_query=settings.x_authors_per_query,
             max_scrolls_per_query=settings.x_max_scrolls_per_query,
@@ -1135,6 +1610,8 @@ async def _run_durable_with_store(
             submission_queue,
             public_fetcher or PlaywrightFetcher(settings.headless, timeout_ms=12_000),
             related_terms,
+            company_id=company_id,
+            platform=platform,
             candidates_per_article=settings.public_candidates_per_article,
             article_filter=article_filter if article_filter is not None else ArticleLinkFilter(settings.openai_api_key, settings.openai_model),
             outcome_report=outcome_report,
@@ -1172,6 +1649,8 @@ async def _run_durable_with_store(
             candidate_store,
             related_terms=related_terms,
             company_name=company_name,
+            company_id=company_id,
+            platform=platform,
             company_domain=company_domain,
             settings=settings,
             handled_profile_urls=handled_profile_urls,
@@ -1179,6 +1658,13 @@ async def _run_durable_with_store(
             batch_number=batch_number,
         )
         metrics.add_batch(batch)
+        if batch.get("snowball_rate_limited"):
+            logger.error(
+                "snowball state=stopped_rate_limit resume_required=true; "
+                "the current parent was acknowledged and untouched queue work remains available"
+            )
+            run_status = "stopped_x_rate_limit"
+            break
         if outcome_report is not None and outcome_report.last_batch_tripped_x_access_circuit_breaker:
             logger.error(
                 "X-access circuit breaker: %d consecutive first-delivery X-fetch failures; "
@@ -1201,17 +1687,347 @@ async def _run_durable_with_store(
     report = metrics.report(
         queue_depth=queue.depth(),
         dead_letter_depth=queue.dead_letter_depth() if hasattr(queue, "dead_letter_depth") else 0,
+        timeouts=outcome_report.timeout_count if outcome_report is not None else 0,
     )
     logger.debug("durable discovery metrics: %s", report)
     return {
         "status": run_status,
+        "company_id": company_id,
         "query": query,
         "company": company_name,
-        "platform": "X",
+        "platform": platform,
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "results": candidate_store.leaderboard(limit=n),
+        "results": _store_leaderboard(
+            candidate_store,
+            company_id=company_id,
+            platform=platform,
+            limit=n,
+            max_age_days=settings.leaderboard_max_age_days,
+        ),
         "metrics": report,
     }
+
+
+@asynccontextmanager
+async def _worker_batch_context(worker: Any):
+    batch_context = getattr(worker, "batch_context", None)
+    if callable(batch_context):
+        async with batch_context():
+            yield
+    else:
+        yield
+
+
+def _snowball_result(
+    output: dict[str, Any],
+    *,
+    status: str,
+    checkpoint: SnowballCheckpoint,
+    source_stats: dict[str, int],
+) -> dict[str, Any]:
+    result = dict(output)
+    result["status"] = status
+    result["snowball_progress"] = {
+        "path": str(checkpoint.path),
+        "active_seed_index": checkpoint.active_seed_index,
+        "completed_seed_count": len(checkpoint.completed_seed_indices),
+        "seed_count": len(checkpoint.seed_accounts),
+        "submitted_child_count": len(checkpoint.submitted_children),
+        "status": checkpoint.status,
+    }
+    result["snowball_source"] = dict(source_stats)
+    return result
+
+
+async def _run_snowball_with_store(
+    n: int,
+    settings: Settings,
+    *,
+    company_name: str,
+    company_id: str,
+    platform: str,
+    company_domain: str,
+    related_terms: list[str],
+    candidate_store: Any,
+    queue: Any,
+    output_path: Path,
+    minimum_seed_score: int,
+    seed_limit: int | None,
+    resume: bool,
+    progress_path: Path,
+    worker: Any | None = None,
+    classifier: Any | None = None,
+    embedding_matcher: Any | None = None,
+    outcome_report: XFetchOutcomeReport | None = None,
+) -> dict[str, Any]:
+    """Expand Mongo seeds one hop through Following, then use the common drain."""
+
+    if resume:
+        checkpoint = SnowballCheckpoint.load(
+            progress_path,
+            company_id=company_id,
+            platform=platform,
+            output_path=output_path,
+            minimum_seed_score=minimum_seed_score,
+        )
+        logger.info(
+            "snowball state=resumed path=%s active_seed_index=%d submitted_children=%d",
+            progress_path,
+            checkpoint.active_seed_index,
+            len(checkpoint.submitted_children),
+        )
+    else:
+        pending_depth = queue.depth()
+        if pending_depth > 0:
+            raise PendingQueueWorkError(
+                f"{platform} queue has {pending_depth} unfinished message(s); run snowball with --resume first"
+            )
+        logger.info(
+            "snowball state=seed_selection_started company_id=%s minimum_score=%d",
+            company_id,
+            minimum_seed_score,
+        )
+        seed_accounts = candidate_store.seed_accounts(
+            company_id=company_id,
+            platform=platform,
+            minimum_score=minimum_seed_score,
+            limit=seed_limit,
+        )
+        checkpoint = SnowballCheckpoint.new(
+            progress_path,
+            company_id=company_id,
+            platform=platform,
+            output_path=output_path,
+            minimum_seed_score=minimum_seed_score,
+            seed_accounts=seed_accounts,
+        )
+        checkpoint.save()
+        logger.info(
+            "snowball state=seed_selection_completed selected=%d seed_limit=%s",
+            len(checkpoint.seed_accounts),
+            seed_limit if seed_limit is not None else "none",
+        )
+
+    # Dedicated snowball is one-hop only. Its children use the same consumer
+    # but must not recursively expand their own Followings.
+    consumer_settings = replace(settings, enable_snowball=False)
+    worker = worker or SequentialProfileWorker(consumer_settings)
+    classifier = classifier or _classifier_for(consumer_settings)
+    embedding_matcher = embedding_matcher or LocalEmbeddingMatcher(
+        consumer_settings.embedding_enabled,
+        consumer_settings.embedding_model,
+    )
+
+    initial_output = await _run_durable_with_store(
+        "snowball",
+        n,
+        consumer_settings,
+        company_name=company_name,
+        company_id=company_id,
+        platform=platform,
+        company_domain=company_domain,
+        related_terms=related_terms,
+        candidate_store=candidate_store,
+        queue=queue,
+        worker=worker,
+        classifier=classifier,
+        embedding_matcher=embedding_matcher,
+        produce_discovery=False,
+        outcome_report=outcome_report,
+    )
+    source_stats = {
+        "seeds_selected": len(checkpoint.seed_accounts),
+        "seeds_processed": len(checkpoint.completed_seed_indices),
+        "seeds_failed": 0,
+        "children_found": 0,
+        "children_submitted": 0,
+        "children_skipped": 0,
+    }
+    if initial_output.get("status") != "completed":
+        return _snowball_result(
+            initial_output,
+            status=str(initial_output["status"]),
+            checkpoint=checkpoint,
+            source_stats=source_stats,
+        )
+    if checkpoint.status == "completed" or checkpoint.first_unfinished_seed() >= len(checkpoint.seed_accounts):
+        checkpoint.set_status("completed")
+        checkpoint.save()
+        return _snowball_result(
+            initial_output,
+            status="completed",
+            checkpoint=checkpoint,
+            source_stats=source_stats,
+        )
+
+    submission_queue = _FreshProfileSubmissionQueue(
+        queue,
+        candidate_store,
+        refresh_after_hours=consumer_settings.profile_refresh_after_hours,
+        company_id=company_id,
+        platform=platform,
+        outcome_report=outcome_report,
+    )
+    stop_output: dict[str, Any] | None = None
+
+    async with _worker_batch_context(worker):
+        seed_index = checkpoint.first_unfinished_seed()
+        while seed_index < len(checkpoint.seed_accounts):
+            seed = checkpoint.seed_accounts[seed_index]
+            seed_handle = seed.handle or seed.profile_url.rsplit("/", 1)[-1]
+            logger.info(
+                "snowball seed_index=%d/%d handle=@%s state=following_fetch_started",
+                seed_index + 1,
+                len(checkpoint.seed_accounts),
+                seed_handle,
+            )
+            wait_before_handle = getattr(worker, "wait_before_handle", None)
+            if callable(wait_before_handle):
+                result = wait_before_handle(seed.profile_url or seed_handle)
+                if inspect.isawaitable(result):
+                    await result
+            try:
+                relationships = await asyncio.wait_for(
+                    worker.fetch_following(seed_handle, consumer_settings.following_max_scrolls),
+                    timeout=max(1, int(consumer_settings.account_attempt_timeout_seconds)),
+                )
+                relationship_urls = tuple(relationships.profile_urls)
+            except XFollowingRateLimitError as exc:
+                # The fetcher carries partial URLs so work found before the
+                # shell is preserved before the controlled stop.
+                relationship_urls = exc.partial_profile_urls
+                for relationship_url in relationship_urls:
+                    child = account_ref(platform, profile_url=relationship_url)
+                    if child.account_id == seed.account_id or checkpoint.account_was_submitted(child):
+                        source_stats["children_skipped"] += 1
+                        continue
+                    sent = _submit_snowball_account(
+                        submission_queue,
+                        child,
+                        company_id=company_id,
+                        platform=platform,
+                    )
+                    checkpoint.record_submitted(child)
+                    checkpoint.save()
+                    source_stats["children_found"] += 1
+                    source_stats["children_submitted"] += int(sent)
+                checkpoint.set_status("stopped_rate_limit")
+                checkpoint.save()
+                source_stats["seeds_processed"] = len(checkpoint.completed_seed_indices)
+                logger.warning(
+                    "snowball state=rate_limit_detected seed_index=%d/%d handle=@%s diagnostics=%s",
+                    seed_index + 1,
+                    len(checkpoint.seed_accounts),
+                    seed_handle,
+                    _safe_x_following_diagnostics(exc.diagnostics),
+                )
+                logger.warning(
+                    "snowball state=checkpoint_saved path=%s active_seed_index=%d",
+                    checkpoint.path,
+                    checkpoint.active_seed_index,
+                )
+                logger.warning(
+                    "snowball state=stopped_rate_limit resume_required=true"
+                )
+                stop_output = _snowball_result(
+                    initial_output,
+                    status="stopped_x_rate_limit",
+                    checkpoint=checkpoint,
+                    source_stats=source_stats,
+                )
+                break
+            except Exception as exc:
+                source_stats["seeds_failed"] += 1
+                logger.warning(
+                    "snowball seed_index=%d/%d handle=@%s state=following_fetch_failed reason=%s",
+                    seed_index + 1,
+                    len(checkpoint.seed_accounts),
+                    seed_handle,
+                    exc,
+                )
+                checkpoint.mark_seed_completed(seed_index)
+                checkpoint.save()
+                source_stats["seeds_processed"] = len(checkpoint.completed_seed_indices)
+                seed_index = checkpoint.first_unfinished_seed()
+                continue
+
+            source_stats["children_found"] += len(relationship_urls)
+            for relationship_url in relationship_urls:
+                child = account_ref(platform, profile_url=relationship_url)
+                if child.account_id == seed.account_id or checkpoint.account_was_submitted(child):
+                    source_stats["children_skipped"] += 1
+                    continue
+                sent = _submit_snowball_account(
+                    submission_queue,
+                    child,
+                    company_id=company_id,
+                    platform=platform,
+                )
+                checkpoint.record_submitted(child)
+                checkpoint.save()
+                source_stats["children_submitted"] += int(sent)
+            checkpoint.mark_seed_completed(seed_index)
+            checkpoint.set_status("running")
+            checkpoint.save()
+            source_stats["seeds_processed"] = len(checkpoint.completed_seed_indices)
+            logger.info(
+                "snowball seed_index=%d/%d handle=@%s state=following_fetch_completed followed=%d submitted=%d skipped=%d",
+                seed_index + 1,
+                len(checkpoint.seed_accounts),
+                seed_handle,
+                len(relationship_urls),
+                source_stats["children_submitted"],
+                source_stats["children_skipped"],
+            )
+            seed_index = checkpoint.first_unfinished_seed()
+
+    if stop_output is not None:
+        return stop_output
+
+    checkpoint.set_status("completed")
+    checkpoint.save()
+    logger.info(
+        "snowball state=seed_expansion_completed seeds_selected=%d seeds_processed=%d seeds_failed=%d children_found=%d submitted=%d",
+        source_stats["seeds_selected"],
+        source_stats["seeds_processed"],
+        source_stats["seeds_failed"],
+        source_stats["children_found"],
+        source_stats["children_submitted"],
+    )
+    logger.info("snowball state=queue_drain_started")
+    final_output = await _run_durable_with_store(
+        "snowball",
+        n,
+        consumer_settings,
+        company_name=company_name,
+        company_id=company_id,
+        platform=platform,
+        company_domain=company_domain,
+        related_terms=related_terms,
+        candidate_store=candidate_store,
+        queue=queue,
+        worker=worker,
+        classifier=classifier,
+        embedding_matcher=embedding_matcher,
+        produce_discovery=False,
+        outcome_report=outcome_report,
+    )
+    if final_output.get("status") != "completed":
+        checkpoint.set_status("running")
+        checkpoint.save()
+        return _snowball_result(
+            final_output,
+            status=str(final_output["status"]),
+            checkpoint=checkpoint,
+            source_stats=source_stats,
+        )
+    logger.info("snowball state=completed")
+    return _snowball_result(
+        final_output,
+        status="completed",
+        checkpoint=checkpoint,
+        source_stats=source_stats,
+    )
 
 
 async def run_durable_pipeline(
@@ -1220,7 +2036,9 @@ async def run_durable_pipeline(
     settings: Settings,
     output_path: Path | None = None,
     *,
+    company_id: str | None = None,
     company_name: str | None = None,
+    platform: str | None = None,
     company_domain: str | None = None,
     related_terms: list[str] | None = None,
     candidate_store: Any | None = None,
@@ -1229,9 +2047,15 @@ async def run_durable_pipeline(
 ) -> dict[str, Any]:
     query, terms = _validate_durable_inputs(query, n, settings, company_name, company_domain, related_terms)
     assert company_name is not None and company_domain is not None
+    resolved_company_id = company_id or DurableProfileQueue.company_slug(company_name)
+    resolved_platform = validate_platform(platform or settings.platform)
+    if not get_platform_adapter(resolved_platform).implemented:
+        raise ValueError(f"platform adapter is not implemented yet: {resolved_platform}")
     outcome_report = XFetchOutcomeReport(
         company_name,
         settings.x_fetch_log_dir,
+        company_id=resolved_company_id,
+        platform=resolved_platform,
         refresh_after_hours=settings.profile_refresh_after_hours,
     )
     output: dict[str, Any] | None = None
@@ -1239,19 +2063,31 @@ async def run_durable_pipeline(
     worker_lock = dependencies.pop("worker_lock", None) or ExclusiveLocalXWorkerLock(settings.x_worker_lock_path)
     try:
         with worker_lock:
-            queue = queue or DurableProfileQueue.from_settings(settings, company_name)
+            queue = queue or DurableProfileQueue.from_settings(
+                settings,
+                company_name,
+                company_id=resolved_company_id,
+                platform=resolved_platform,
+            )
             if candidate_store is not None:
                 output = await _run_durable_with_store(
-                    query, n, settings, company_name=company_name, company_domain=company_domain,
+                    query, n, settings, company_id=resolved_company_id, platform=resolved_platform,
+                    company_name=company_name, company_domain=company_domain,
                     related_terms=terms, candidate_store=candidate_store, queue=queue,
                     outcome_report=outcome_report, **dependencies,
                 )
             else:
                 if not settings.mongodb_url:
                     raise ValueError("MONGODB_URL is required for durable company leaderboard persistence")
-                with open_company_candidate_store(settings.mongodb_url, company_name) as store:
+                with open_company_candidate_store(
+                    settings.mongodb_url,
+                    company_name,
+                    company_id=resolved_company_id,
+                    platform=resolved_platform,
+                ) as store:
                     output = await _run_durable_with_store(
-                        query, n, settings, company_name=company_name, company_domain=company_domain,
+                        query, n, settings, company_id=resolved_company_id, platform=resolved_platform,
+                        company_name=company_name, company_domain=company_domain,
                         related_terms=terms, candidate_store=store, queue=queue,
                         outcome_report=outcome_report, **dependencies,
                     )
@@ -1275,6 +2111,131 @@ async def run_durable_pipeline(
     return output
 
 
+async def run_snowball_pipeline(
+    query: str,
+    n: int,
+    settings: Settings,
+    output_path: Path | None = None,
+    *,
+    company_id: str | None = None,
+    company_name: str | None = None,
+    platform: str | None = None,
+    company_domain: str | None = None,
+    related_terms: list[str] | None = None,
+    minimum_seed_score: int = 60,
+    seed_limit: int | None = None,
+    resume: bool = False,
+    progress_path: Path | None = None,
+    candidate_store: Any | None = None,
+    queue: Any | None = None,
+    **dependencies: Any,
+) -> dict[str, Any]:
+    """Run one-hop Following expansion from eligible MongoDB candidates."""
+
+    query, terms = _validate_durable_inputs(
+        query,
+        n,
+        settings,
+        company_name,
+        company_domain,
+        related_terms,
+    )
+    assert company_name is not None and company_domain is not None
+    resolved_company_id = company_id or DurableProfileQueue.company_slug(company_name)
+    resolved_platform = validate_platform(platform or settings.platform)
+    if resolved_platform != "x":
+        raise ValueError("the snowball command currently supports only the X platform")
+    output = output_path or settings.data_dir / f"{_safe_filename(query)}_x_influencers.json"
+    resolved_progress_path = Path(progress_path) if progress_path else progress_path_for_output(output)
+    if minimum_seed_score < 0:
+        raise ValueError("minimum_seed_score must not be negative")
+    if seed_limit is not None and seed_limit < 1:
+        raise ValueError("seed_limit must be at least 1")
+
+    outcome_report = XFetchOutcomeReport(
+        company_name,
+        settings.x_fetch_log_dir,
+        company_id=resolved_company_id,
+        platform=resolved_platform,
+        refresh_after_hours=settings.profile_refresh_after_hours,
+    )
+    result: dict[str, Any] | None = None
+    report_status = "failed"
+    worker_lock = dependencies.pop("worker_lock", None) or ExclusiveLocalXWorkerLock(settings.x_worker_lock_path)
+    try:
+        with worker_lock:
+            queue = queue or DurableProfileQueue.from_settings(
+                settings,
+                company_name,
+                company_id=resolved_company_id,
+                platform=resolved_platform,
+            )
+            if candidate_store is not None:
+                result = await _run_snowball_with_store(
+                    n,
+                    settings,
+                    company_name=company_name,
+                    company_id=resolved_company_id,
+                    platform=resolved_platform,
+                    company_domain=company_domain,
+                    related_terms=terms,
+                    candidate_store=candidate_store,
+                    queue=queue,
+                    output_path=Path(output),
+                    minimum_seed_score=minimum_seed_score,
+                    seed_limit=seed_limit,
+                    resume=resume,
+                    progress_path=resolved_progress_path,
+                    outcome_report=outcome_report,
+                    **dependencies,
+                )
+            else:
+                if not settings.mongodb_url:
+                    raise ValueError("MONGODB_URL is required for durable company leaderboard persistence")
+                with open_company_candidate_store(
+                    settings.mongodb_url,
+                    company_name,
+                    company_id=resolved_company_id,
+                    platform=resolved_platform,
+                ) as store:
+                    result = await _run_snowball_with_store(
+                        n,
+                        settings,
+                        company_name=company_name,
+                        company_id=resolved_company_id,
+                        platform=resolved_platform,
+                        company_domain=company_domain,
+                        related_terms=terms,
+                        candidate_store=store,
+                        queue=queue,
+                        output_path=Path(output),
+                        minimum_seed_score=minimum_seed_score,
+                        seed_limit=seed_limit,
+                        resume=resume,
+                        progress_path=resolved_progress_path,
+                        outcome_report=outcome_report,
+                        **dependencies,
+                    )
+            assert result is not None
+            report_status = str(result["status"])
+    except asyncio.CancelledError:
+        report_status = "interrupted"
+        raise
+    finally:
+        try:
+            report_path = outcome_report.write(status=report_status)
+            logger.debug("X-fetch outcome report saved: %s", report_path)
+        except Exception:
+            logger.exception("could not save X-fetch outcome report")
+            report_path = None
+    assert result is not None
+    if report_path is not None:
+        result["x_fetch_report"] = str(report_path)
+    result["snowball_progress_file"] = str(resolved_progress_path)
+    save_json(result, Path(output))
+    return result
+
+
 def evaluate_and_persist_profiles(
     profiles: list[XProfile],
     recent_posts_by_handle: dict[str, list[dict[str, Any]]],
@@ -1283,6 +2244,8 @@ def evaluate_and_persist_profiles(
     *,
     related_terms: list[str],
     company_name: str,
+    company_id: str | None = None,
+    platform: str = "x",
     company_domain: str | None,
     settings: Settings,
     candidate_store: Any,
@@ -1296,6 +2259,8 @@ def evaluate_and_persist_profiles(
     """
     if not settings.company_summary:
         raise ValueError("company summary is required for candidate evaluation")
+    company_id = company_id or DurableProfileQueue.company_slug(company_name)
+    platform = validate_platform(platform)
     counts = {"eligible": 0, "ineligible": 0, "inserted": 0, "updated": 0}
     for profile in profiles:
         handle = profile.handle.lower()
@@ -1313,14 +2278,23 @@ def evaluate_and_persist_profiles(
             appearance_count=(appearance_counts or {}).get(handle, 0),
         )
         if not result.eligible:
-            candidate_store.delete(profile.profile_url)
+            _store_delete(
+                candidate_store,
+                profile.profile_url,
+                company_id=company_id,
+                platform=platform,
+            )
             counts["ineligible"] += 1
             continue
         counts["eligible"] += 1
         assert result.score is not None
-        operation = candidate_store.upsert(
+        operation = _store_upsert(
+            candidate_store,
             profile,
             recent_posts_by_handle.get(handle, []),
+            company_id=company_id,
+            company_name=company_name,
+            platform=platform,
             final_score=result.score.score_breakdown.total,
         )
         counts[operation] += 1
@@ -1344,6 +2318,7 @@ async def _run_with_shutdown_signals(
     settings: Settings,
     output_path: Path | None,
     request: dict[str, Any],
+    pipeline_runner: Any = run_pipeline,
 ) -> dict[str, Any]:
     """Cancel the active run on an operator stop so normal cleanup can execute.
 
@@ -1378,7 +2353,7 @@ async def _run_with_shutdown_signals(
         registered_signals.append(received_signal)
 
     try:
-        return await run_pipeline(query, n, settings, output_path, **request)
+        return await pipeline_runner(query, n, settings, output_path, **request)
     except asyncio.CancelledError:
         if requested_signal is None:
             raise
@@ -1396,6 +2371,25 @@ def run(
     **request: Any,
 ) -> dict[str, Any]:
     return asyncio.run(_run_with_shutdown_signals(query, n, settings, output_path, request))
+
+
+def run_snowball(
+    query: str,
+    n: int,
+    settings: Settings,
+    output_path: Path | None = None,
+    **request: Any,
+) -> dict[str, Any]:
+    return asyncio.run(
+        _run_with_shutdown_signals(
+            query,
+            n,
+            settings,
+            output_path,
+            request,
+            pipeline_runner=run_snowball_pipeline,
+        )
+    )
 
 
 def _dedupe_posts(posts: list[dict[str, Any]]) -> list[dict[str, Any]]:

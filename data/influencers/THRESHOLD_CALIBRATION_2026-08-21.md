@@ -1,8 +1,8 @@
 # Threshold Calibration: Saved X Candidate Outputs
 
-> **Current calculation:** `normalized-simple-lexical-v3`. The original JSON
-> outputs are preserved unchanged; this report is the sole location for the
-> recalculated lexical, semantic, and hybrid values.
+> **Historical calculation:** `normalized-simple-lexical-v3`. The original
+> JSON outputs are preserved unchanged; this report records the earlier
+> calibration model and is not a recalculation of the current runtime.
 
 ## Scope and method
 
@@ -13,12 +13,17 @@ agreed independent relevance design:
 hybrid relevance = 0.60 × lexical overlap + 0.40 × normalized MiniLM similarity
 ```
 
-Lexical overlap first normalizes text (case, punctuation, hyphens, hashtags,
-camel-case hashtags, whitespace, and basic plural forms). A full normalized
-phrase match is worth `1.0`; a match on one word of a multi-word term is worth
-`0.5`. All terms have equal weight. The lexical score is `0.50 × bio score +
-0.50 × average post score`. Semantic similarity compares the supplied company
-summary with candidate bio plus up to five saved recent posts.
+This historical report first normalized text (case, punctuation, hyphens,
+hashtags, camel-case hashtags, whitespace, and basic plural forms). A full
+normalized phrase match was worth `1.0`; a match on one word of a multi-word
+term was worth `0.5`. All terms had equal weight. The lexical score was
+`0.50 × bio score + 0.50 × average post score`. Semantic similarity compares
+the supplied company summary with candidate bio plus up to five saved recent
+posts.
+
+The current runtime uses soft-saturating word weights and a fixed five-point
+evidence budget per bio/post surface; see the relevance design in
+`X_DISCOVERY_PERSISTENT_QUEUE_PLAN.md`.
 
 Final-score weights remain undecided, so this report intentionally does not
 show a recalculated final score or rerank candidates.
@@ -30,7 +35,7 @@ Judgement labels were made from the saved X URL, bio, and recent-post content:
 clearly an influencer for this company.
 - **Unrelated**: no credible fit.
 
-## Current results: fixed denominator of 5
+## Historical results: fixed denominator of 5
 
 Each bio/post surface divides its matched evidence by `5`, regardless of the
 number of configured related terms, and caps that surface score at `1.0`.

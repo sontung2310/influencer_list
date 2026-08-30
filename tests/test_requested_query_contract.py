@@ -74,6 +74,77 @@ def test_settings_defaults_and_allows_configuring_the_profile_refresh_interval(m
     assert load_settings().profile_refresh_after_hours == 48
 
 
+def test_settings_defaults_and_allows_configuring_leaderboard_freshness(monkeypatch):
+    monkeypatch.delenv("LEADERBOARD_MAX_AGE_DAYS", raising=False)
+    assert load_settings().leaderboard_max_age_days == 30
+
+    monkeypatch.setenv("LEADERBOARD_MAX_AGE_DAYS", "45")
+    assert load_settings().leaderboard_max_age_days == 45
+
+
+def test_settings_reads_dashboard_database_credentials_from_environment(monkeypatch):
+    monkeypatch.setenv("DATABASE_HOST", "dashboard.example.test")
+    monkeypatch.setenv("DATABASE_NAME", "dashboard")
+    monkeypatch.setenv("DATABASE_USERNAME", "dashboard-user")
+    monkeypatch.setenv("DATABASE_PASSWORD", "dashboard-password")
+
+    loaded = load_settings()
+
+    assert loaded.database_host == "dashboard.example.test"
+    assert loaded.database_name == "dashboard"
+    assert loaded.database_username == "dashboard-user"
+    assert loaded.database_password == "dashboard-password"
+
+
+def test_load_settings_uses_settings_dataclass_defaults_for_fallbacks(monkeypatch, tmp_path):
+    for name in (
+        "GOOD_HYBRID_RELEVANCE_THRESHOLD",
+        "ENABLE_SNOWBALL",
+        "FOLLOWING_MAX_SCROLLS",
+        "ACCOUNT_ATTEMPT_TIMEOUT_SECONDS",
+        "X_HANDLE_DELAY_MIN_SECONDS",
+        "X_HANDLE_DELAY_MAX_SECONDS",
+        "X_SCROLL_DELAY_MIN_SECONDS",
+        "X_SCROLL_DELAY_MAX_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("")
+
+    loaded = load_settings(str(empty_env))
+    defaults = Settings()
+
+    assert loaded.good_hybrid_relevance_threshold == defaults.good_hybrid_relevance_threshold
+    assert loaded.enable_snowball == defaults.enable_snowball
+    assert loaded.following_max_scrolls == defaults.following_max_scrolls
+    assert loaded.account_attempt_timeout_seconds == defaults.account_attempt_timeout_seconds
+    assert loaded.x_handle_delay_min_seconds == defaults.x_handle_delay_min_seconds
+    assert loaded.x_handle_delay_max_seconds == defaults.x_handle_delay_max_seconds
+    assert loaded.x_scroll_delay_min_seconds == defaults.x_scroll_delay_min_seconds
+    assert loaded.x_scroll_delay_max_seconds == defaults.x_scroll_delay_max_seconds
+
+
+def test_settings_reads_and_validates_x_pacing_ranges(monkeypatch, tmp_path):
+    monkeypatch.setenv("X_HANDLE_DELAY_MIN_SECONDS", "4")
+    monkeypatch.setenv("X_HANDLE_DELAY_MAX_SECONDS", "7")
+    monkeypatch.setenv("X_SCROLL_DELAY_MIN_SECONDS", "1.25")
+    monkeypatch.setenv("X_SCROLL_DELAY_MAX_SECONDS", "2.75")
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("")
+
+    loaded = load_settings(str(empty_env))
+
+    assert loaded.x_handle_delay_min_seconds == 4
+    assert loaded.x_handle_delay_max_seconds == 7
+    assert loaded.x_scroll_delay_min_seconds == 1.25
+    assert loaded.x_scroll_delay_max_seconds == 2.75
+
+    monkeypatch.setenv("X_SCROLL_DELAY_MIN_SECONDS", "4")
+    monkeypatch.setenv("X_SCROLL_DELAY_MAX_SECONDS", "3")
+    with pytest.raises(ValueError, match="X_SCROLL_DELAY_MAX_SECONDS"):
+        load_settings(str(empty_env))
+
+
 def test_settings_bound_the_x_access_failure_streak_to_one_receive_batch(monkeypatch):
     monkeypatch.setenv("SQS_RECEIVE_BATCH_SIZE", "3")
     monkeypatch.setenv("X_ACCESS_FAILURE_STREAK_LIMIT", "4")
@@ -114,6 +185,42 @@ def test_cli_resume_drains_without_producing_duplicate_discovery(monkeypatch, tm
     assert calls["produce_discovery"] is False
 
 
+def test_cli_enable_snowball_overrides_the_loaded_setting(monkeypatch, tmp_path):
+    calls = {}
+    monkeypatch.setattr(
+        cli,
+        "load_settings",
+        lambda _env_file: Settings(company_summary="Marketing consultancy", enable_snowball=False),
+    )
+
+    def fake_run(*args, **kwargs):
+        calls["settings"] = args[2]
+        calls.update(kwargs)
+        return {"results": []}
+
+    monkeypatch.setattr(cli, "run", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "x_influencer_discovery",
+            "run",
+            "--company-name", "Marketing Eye",
+            "--company-domain", "marketingeye.com.au",
+            "--company-summary", "Marketing consultancy",
+            "--field", "Marketing",
+            "--related-terms", "marketing strategy",
+            "--limit", "5",
+            "--enable-snowball",
+            "--output", str(tmp_path / "results.json"),
+        ],
+    )
+
+    cli.main()
+
+    assert calls["settings"].enable_snowball is True
+
+
 def test_cli_reports_a_safe_interruption_without_a_traceback(monkeypatch, tmp_path, caplog):
     caplog.set_level("INFO")
     monkeypatch.setattr(cli, "load_settings", lambda _env_file: Settings(company_summary="Marketing consultancy"))
@@ -148,8 +255,9 @@ def test_cli_reports_a_safe_interruption_without_a_traceback(monkeypatch, tmp_pa
 
 def test_cli_export_writes_the_current_durable_leaderboard(monkeypatch, tmp_path):
     @contextmanager
-    def fake_store(_mongodb_url, company_name):
-        assert company_name == "Marketing Eye"
+    def fake_store(_mongodb_url, *, company_id, platform):
+        assert company_id == "company_marketing_eye"
+        assert platform == "x"
 
         class Store:
             def leaderboard(self, *, limit):
@@ -158,8 +266,33 @@ def test_cli_export_writes_the_current_durable_leaderboard(monkeypatch, tmp_path
 
         yield Store()
 
-    monkeypatch.setattr(cli, "load_settings", lambda _env_file: Settings(mongodb_url="mongodb://example.test"))
+    from x_influencer_discovery.dashboard_export import DashboardPublishReport
+
+    monkeypatch.setattr(
+        cli,
+        "load_settings",
+        lambda _env_file: Settings(
+            mongodb_url="mongodb://example.test",
+            database_host="dashboard.example.test",
+            database_name="dashboard",
+            database_username="user",
+            database_password="password",
+        ),
+    )
     monkeypatch.setattr(cli, "open_company_candidate_store", fake_store)
+    monkeypatch.setattr(cli, "build_dashboard_mongodb_url", lambda **_kwargs: "mongodb://dashboard.test")
+    monkeypatch.setattr(
+        cli,
+        "publish_dashboard_influencers",
+        lambda _url, company_domain, results, *, dry_run: DashboardPublishReport(
+            company_domain=company_domain,
+            rows_written=len(results),
+            matched_count=1,
+            modified_count=1,
+            dry_run=dry_run,
+            rows=[{"name": "janedoe", "img": "https://images.example/jane.jpg", "followers": 1}],
+        ),
+    )
     output_path = tmp_path / "leaderboard.json"
     monkeypatch.setattr(
         sys,
@@ -167,7 +300,8 @@ def test_cli_export_writes_the_current_durable_leaderboard(monkeypatch, tmp_path
         [
             "x_influencer_discovery",
             "export",
-            "--company-name", "Marketing Eye",
+            "--company-id", "company_marketing_eye",
+            "--company-domain", "marketingeye.com.au",
             "--limit", "5",
             "--output", str(output_path),
         ],
@@ -176,5 +310,5 @@ def test_cli_export_writes_the_current_durable_leaderboard(monkeypatch, tmp_path
     cli.main()
 
     output = __import__("json").loads(output_path.read_text())
-    assert output["company"] == "Marketing Eye"
+    assert output["company_id"] == "company_marketing_eye"
     assert output["results"][0]["profile"]["bio"] == "Marketing strategist"
